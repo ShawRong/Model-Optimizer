@@ -14,9 +14,11 @@
 # limitations under the License.
 
 import copy
+import gc
 import json
 import os
 import shutil
+import weakref
 from contextlib import nullcontext
 
 import pytest
@@ -33,12 +35,14 @@ from _test_utils.torch.quantization.quant_utils import (
     nvfp4_static_amax_dtypes,
 )
 from _test_utils.torch.transformers_models import create_tiny_llama_dir
+from accelerate import hooks as accelerate_hooks
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
 from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 from transformers import AutoConfig, AutoModelForCausalLM
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.utils import (
     enable_weight_access_and_writeback,
     is_quantized_linear,
@@ -140,6 +144,46 @@ def test_cpu_offloaded_tinyllama(tmp_path):
     assert torch.allclose(output_ref.logits, output_test.logits)
 
 
+def test_offloaded_quantizer_keeps_what_its_setter_wrote(tmp_path):
+    """A setter writes through ``.data``, which leaves ``_version`` alone; the offload must keep it."""
+    model, _, _, inputs = make_cpu_offloaded_model(tmp_path)
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda model: model(inputs))
+    linear = model.model.layers[0].self_attn.q_proj
+    quantizer = linear.weight_quantizer
+    with enable_weight_access_and_writeback(linear, model):
+        pass
+    assert quantizer._amax.device.type == "cpu"
+
+    amax = quantizer._amax * 2
+    with enable_weight_access_and_writeback(linear, model):
+        quantizer.amax = amax
+    assert quantizer._amax.device.type == "cpu"
+    assert torch.equal(quantizer._amax, amax)
+
+
+def test_offloaded_layer_keeps_bias_calibration_off_the_gpu(tmp_path):
+    """A static-bias quantizer's bias calibrator leaves the GPU with the offloaded layer's weights."""
+    model, _, _, inputs = make_cpu_offloaded_model(tmp_path)
+    input_cfg = {"num_bits": 8, "axis": None, "bias": {-1: None, "type": "static"}}
+    quant_cfg = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*input_quantizer", "cfg": input_cfg},
+        ],
+        "algorithm": "max",
+    }
+    mtq.quantize(model, make_layerwise_cfg(quant_cfg), lambda model: model(inputs))
+    bias_state = [
+        tensor
+        for quantizer in model.model.layers[0].modules()
+        if isinstance(quantizer, TensorQuantizer) and quantizer._bias_calibrator is not None
+        for tensor in vars(quantizer._bias_calibrator).values()
+        if isinstance(tensor, torch.Tensor)
+    ]
+    assert bias_state
+    assert all(tensor.device.type == "cpu" for tensor in bias_state)
+
+
 @pytest.mark.parametrize("use_checkpoint", [False, True], ids=["no_ckpt", "ckpt"])
 def test_layerwise_calibrate_cpu_offloaded(tmp_path, use_checkpoint):
     """Layerwise calibration on CPU-offloaded model matches GPU-only reference."""
@@ -183,6 +227,20 @@ def test_layerwise_calibrate_cpu_offloaded(tmp_path, use_checkpoint):
                 )
 
     assert torch.allclose(output_ref.logits, output_test.logits)
+
+    # Between uses, the offloaded layer's quantizer state stays off the GPU like its weights.
+    offloaded_state = [
+        tensor
+        for quantizer in model.model.layers[0].modules()
+        if isinstance(quantizer, TensorQuantizer)
+        for tensor in [
+            *quantizer.buffers(recurse=False),
+            *(vars(quantizer._calibrator).values() if quantizer._calibrator is not None else ()),
+        ]
+        if isinstance(tensor, torch.Tensor)
+    ]
+    assert offloaded_state
+    assert all(tensor.device.type == "cpu" for tensor in offloaded_state)
 
     if use_checkpoint:
         manifest_path = os.path.join(ckpt_dir, "manifest.json")
@@ -684,3 +742,131 @@ def test_layerwise_calibrate_disk_offloaded(tmp_path, use_checkpoint):
                 )
 
     assert torch.allclose(output_ref.logits, output_test.logits)
+
+
+def test_failed_composite_cleanup_releases_onloaded_weights(monkeypatch):
+    model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+    for owner in model:
+        add_hook_to_module(
+            owner,
+            AlignDevicesHook(
+                execution_device="cuda:0", offload=True, weights_map=dict(owner.state_dict())
+            ),
+        )
+    native_set = accelerate_hooks.set_module_tensor_to_device
+
+    def fail_offload(module, name, device, *args, **kwargs):
+        # model[0] still offloads successfully; only its sibling fails native cleanup.
+        if module is model[1] and name == "weight" and device == "meta":
+            raise RuntimeError("native cleanup failed")
+        return native_set(module, name, device, *args, **kwargs)
+
+    monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_offload)
+    with (
+        pytest.raises(RuntimeError, match="native cleanup failed") as error,
+        enable_weight_access_and_writeback(model, model),
+        torch.no_grad(),
+    ):
+        onloaded = weakref.ref(model[0].weight)
+        assert model[0].weight.is_cuda
+        model[0].weight.add_(1)
+    monkeypatch.undo()
+    # The retained exception must not pin the sibling's onloaded CUDA parameter.
+    assert error.value is not None and model[0].weight.is_meta
+    gc.collect()
+    assert onloaded() is None
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["body", "cleanup", "carry_cleanup", "rebind", "transpose_rebind", "double_rebind"],
+)
+def test_offloaded_quantizer_releases_carried_state_on_failure(failure_stage, monkeypatch):
+    owner = nn.Linear(4, 4, bias=False)
+    mtq.replace_quant_module(owner)
+    quantizer = owner.input_quantizer
+    quantizer.pre_quant_scale = torch.ones(4)
+    rebind = failure_stage.endswith("rebind")
+    original_stat = (
+        torch.tensor(2.0).expand(2)
+        if failure_stage == "carry_cleanup"
+        else torch.tensor([[2.0, 3.0], [4.0, 5.0]])
+        if failure_stage == "transpose_rebind"
+        else torch.tensor(2.0)
+    )
+    expected_stat = (
+        original_stat.t().clone()
+        if failure_stage == "transpose_rebind"
+        else torch.full_like(original_stat, 4.0 if rebind else 2.0)
+    )
+    quantizer._calibrator._calib_amax = original_stat
+    hook = AlignDevicesHook(
+        execution_device="cuda:0", offload=True, weights_map=dict(owner.state_dict())
+    )
+    add_hook_to_module(owner, hook)
+    native_set = accelerate_hooks.set_module_tensor_to_device
+    failed = False
+
+    def fail_offload(module, name, device, *args, **kwargs):
+        nonlocal failed
+        if module is owner and name == "weight" and device == "meta" and not failed:
+            failed = True
+            raise RuntimeError("native cleanup failed")
+        return native_set(module, name, device, *args, **kwargs)
+
+    failure = (
+        nullcontext()
+        if rebind
+        else pytest.raises(
+            RuntimeError,
+            match="single memory location" if failure_stage == "carry_cleanup" else "failed",
+        )
+    )
+    gc.collect()
+    allocated = torch.cuda.memory_allocated()
+    with (
+        failure as error,
+        enable_weight_access_and_writeback(owner, owner),
+        torch.no_grad(),
+    ):
+        assert quantizer.pre_quant_scale.is_cuda
+        assert quantizer._calibrator._calib_amax.is_cuda
+        quantizer.pre_quant_scale.add_(1)
+        quantizer._quantizer_cache = {"derived": torch.ones(4, device="cuda")}
+        if failure_stage == "body":
+            quantizer._calibrator._calib_amax = quantizer._calibrator._calib_amax + 1
+            raise RuntimeError("body failed")
+        if rebind:
+            quantizer.pre_quant_scale.data = torch.full((4,), 3.0)
+            # A CUDA rebinding keeps ``_version``; the carried master must still be updated.
+            stat = quantizer._calibrator._calib_amax
+            if failure_stage == "transpose_rebind":
+                # Same storage, offset, shape and dtype; only the stride changes.
+                stat.data = stat.t()
+            elif failure_stage == "double_rebind":
+                # The second result can land on the address freed by the first rebinding.
+                stat.data = stat + 1
+                stat.data = stat + 1
+            else:
+                stat.data = torch.tensor(4.0, device="cuda")
+        else:
+            quantizer._calibrator._calib_amax.add_(1)
+            if failure_stage == "cleanup":
+                monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_offload)
+    assert owner.weight.is_meta and hook.offload
+    assert quantizer.pre_quant_scale.device.type == "cpu"
+    # Earlier successful copy-backs remain caller-owned if a later statistic fails.
+    scale = 3.0 if rebind else 2.0 if failure_stage == "carry_cleanup" else 1.0
+    torch.testing.assert_close(quantizer.pre_quant_scale, torch.full((4,), scale))
+    assert quantizer._calibrator._calib_amax is original_stat
+    assert original_stat.device.type == "cpu"
+    torch.testing.assert_close(original_stat, expected_stat, rtol=0, atol=0)
+    assert quantizer._quantizer_cache is None
+    # A retained error must not pin onloaded CUDA storage, including carried views. A native
+    # offload failure is excluded: Accelerate's own raising frame still holds the weight.
+    gc.collect()
+    assert error is None or error.value is not None
+    if failure_stage != "cleanup":
+        assert torch.cuda.memory_allocated() == allocated
+    with enable_weight_access_and_writeback(owner, owner):
+        assert owner.weight.is_cuda

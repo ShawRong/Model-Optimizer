@@ -19,28 +19,18 @@ import contextlib
 import math
 import warnings
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 import torch
 import torch.distributed as dist
-
-try:
-    from torch.distributed.tensor import DTensor
-except ImportError:
-    DTensor = None
-
-if hasattr(torch.onnx, "_globals"):
-    from torch.onnx._globals import GLOBALS
-else:  # torch >= 2.9
-    from torch.onnx._internal.torchscript_exporter._globals import GLOBALS
-
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 from modelopt.torch.utils import same_device_as, standardize_constructor_args
 from modelopt.torch.utils.distributed import DistributedProcessGroup
 
-from ... import calib
+from ... import calib, tensor_quant
 from ... import utils as quant_utils
 from ...config import QuantizerAttributeConfig, RotateConfig
 from ...qtensor import (
@@ -59,11 +49,13 @@ from ...tensor_quant import (
     fake_tensor_quant,
     fp4_cast_ste,
     int_cast_ste,
+    nvfp4_fp8_upcast_fake_quant,
     scaled_e4m3,
     static_blockwise_fp4_fake_quant,
 )
 from ...utils import is_torch_export_mode
 from ...utils.numeric_utils import E4M3_MAX, fp8_max_for_normalization
+from ...utils.weight_cache import cached_fake_quantize
 from ..functional import normalized_hadamard_transform
 
 # torch.finfo(...).tiny gives the smallest normal E4M3 value; scale clamping needs
@@ -85,11 +77,17 @@ __all__ = [
 
 
 QuantBackendEntrypoint = Callable[[torch.Tensor, "TensorQuantizer"], torch.Tensor]
+QuantBackendExportConverter = Callable[[nn.Module], None]
 
 _QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {}
+_QUANT_BACKEND_EXPORT_CONVERTERS: dict[str, QuantBackendExportConverter] = {}
 
 
-def register_quant_backend(name: str, entrypoint: QuantBackendEntrypoint) -> None:
+def register_quant_backend(
+    name: str,
+    entrypoint: QuantBackendEntrypoint,
+    export_converter: QuantBackendExportConverter | None = None,
+) -> None:
     """Register a custom quantization backend.
 
     Args:
@@ -99,14 +97,49 @@ def register_quant_backend(name: str, entrypoint: QuantBackendEntrypoint) -> Non
             See :class:`modelopt.torch.quantization.config.QuantizerAttributeConfig`
             for details on choosing from the registered backends via the ``backend`` and
             ``backend_extra_args`` fields.
+        export_converter: Optional. A callable that takes a module and, in place, converts every
+            enabled quantizer of this backend in it into a built-in one that the export writes
+            (such as a static NVFP4 weight quantizer holding the backend's scales) or disables it,
+            since the export does not know the backend's format. The Hugging Face checkpoint
+            exports of a transformers model call it as they prepare a model with an enabled
+            quantizer of this backend, before they build the quantization config and pack the
+            weights: ``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and
+            ``export_speculative_decoding``, which exports the whole model before it keeps the draft
+            model's weights. They call it with the model. Under FSDP2 they first call it, on every
+            rank, with each module that holds such a quantizer and a weight that FSDP2 shards, its
+            weights gathered whole, and then with the model only if such a quantizer is left: the
+            converter must change a weight in place (as ``weight.copy_`` does), which is then
+            written back to the shards, and convert alike on every rank. On an expert-parallel
+            model, each rank with an enabled quantizer of this backend calls it with its own part
+            of the model: a fused-experts module holds only the rank's experts, and its per-expert
+            weight quantizers are indexed by local expert, as the module's ``get_expert_weight``
+            takes them, and the converter must convert or disable all the experts of a
+            fused-experts projection alike, since the export writes them as one tensor. Under
+            FSDP2 or expert parallelism the converter must start no collective, since the ranks
+            raise one rank's error together only after it returns. An offloaded or layerwise
+            export refuses such a model instead, before any
+            converter runs, and the export raises if an enabled quantizer of a backend with a
+            converter is left after the converters run. Like the rest of the export, the converter
+            changes the model in place, and it returns nothing, since the caller of the export
+            keeps the same model. The converted quantizers are then exported as any built-in ones:
+            for example, NVFP4 layers that take the same input, such as q/k/v or gate/up, get the
+            largest of their global scales so that serving can fuse them, and the block scales of
+            the others are requantized to it, so a converter that needs exact scales should give
+            those layers one global amax.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
     if not callable(entrypoint):
         raise TypeError("Entrypoint must be callable.")
+    if export_converter is not None and not callable(export_converter):
+        raise TypeError("Export converter must be callable.")
     if name in _QUANT_FUNCTIONAL_BACKENDS:
         warnings.warn(f"Overwriting existing backend: {name}")
     _QUANT_FUNCTIONAL_BACKENDS[name] = entrypoint
+    if export_converter is None:
+        _QUANT_BACKEND_EXPORT_CONVERTERS.pop(name, None)
+    else:
+        _QUANT_BACKEND_EXPORT_CONVERTERS[name] = export_converter
 
 
 def unregister_quant_backend(name: str) -> None:
@@ -118,6 +151,7 @@ def unregister_quant_backend(name: str) -> None:
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
     _QUANT_FUNCTIONAL_BACKENDS.pop(name, None)
+    _QUANT_BACKEND_EXPORT_CONVERTERS.pop(name, None)
 
 
 def is_registered_quant_backend(name: str) -> bool:
@@ -159,6 +193,8 @@ class TensorQuantizer(nn.Module):
     """
 
     _skip_properties_for_save_restore = {
+        # Buffer/parameter layouts are serialized separately from quantizer properties.
+        "_pytorch_state_metadata",
         "_calibrator",
         "_bias_calibrator",
         "_original_shape",
@@ -181,6 +217,11 @@ class TensorQuantizer(nn.Module):
         "pre_bwd_fn",
         # quantizer cache for custom backends, like luts
         "_quantizer_cache",
+        # Repair execution state belongs to the active policy, not model checkpoints.
+        "_local_repair_state",
+        "_local_repair_active",
+        "_local_repair_open",
+        "_fake_quantize",
         # Runtime-only set of storage attributes tied to shared state. The tied
         # aliases are rebuilt from calibration config and tensor state during restore.
         "_shared_quant_tied_attrs",
@@ -243,6 +284,11 @@ class TensorQuantizer(nn.Module):
         def _axis_setter(val):
             if getattr(self, "_calibrator", None) is not None:
                 self._calibrator._axis = val
+            if val is not None:
+                # axis and block_sizes are mutually exclusive; clear block_sizes when axis is set,
+                # including any the forward consumed and the config restored, so every rank ends
+                # in this layout
+                setattr(self, "_block_sizes", None)
             return val
 
         def _block_sizes_setter(val):
@@ -274,6 +320,14 @@ class TensorQuantizer(nn.Module):
             "constant_amax": ("_constant_amax", _constant_amax_setter),
         }
 
+        consumed = getattr(self, "_consumed_block_sizes", None)
+        if consumed is not None and {"axis", "block_sizes"} & set(attribute_cfg.keys()):
+            # A new layout starts from the configured one the forward rewrote, which a rank that
+            # never ran the forward still holds, so every rank ends in the same layout.
+            self._axis, self._block_sizes, self._consumed_block_sizes = None, consumed, None
+            if getattr(self, "_calibrator", None) is not None:
+                self._calibrator._axis = None
+
         for attribute, val in attribute_cfg.items():
             assert attribute in QuantizerAttributeConfig.model_fields, (
                 f"{attribute} is not a valid `TensorQuantizer` attribute"
@@ -288,6 +342,43 @@ class TensorQuantizer(nn.Module):
 
         if self.is_mx_format:
             self._pass_through_bwd = True
+
+    def _check_fp8_upcast(self):
+        """Reject an effective ``fp8_upcast`` configuration the config validator would reject.
+
+        Partial updates, attribute setters and state restores bypass ``QuantizerAttributeConfig``
+        validation, so ``forward`` checks before quantizing, ahead of any subclass's
+        ``_fake_quantize``; checking on update would leave a refused update applied.
+        """
+        if self.is_nvfp4_fp8_upcast and not (
+            self.is_nvfp4_dynamic
+            and self._block_sizes.get(-1) == 16
+            and not self._block_sizes.get("four_over_six", False)
+            and getattr(self, "backend", None) is None
+            and self.bias is None
+        ):
+            raise ValueError(
+                "fp8_upcast requires symmetric dynamic block-16 NVFP4 (E2M1, E4M3 block scales)"
+                " without four_over_six."
+            )
+
+    @staticmethod
+    def attribute_config_from_modelopt_state(state: dict[str, Any]) -> dict[str, Any]:
+        """Return the :class:`QuantizerAttributeConfig` fields of a properties-only quantizer state.
+
+        Inverts :meth:`set_from_attribute_config` for the state saved by
+        ``get_modelopt_state(properties_only=True)``; keys that are not config fields are ignored.
+        """
+        inverse_getters: dict[str, tuple[str, Callable]] = {
+            "_disabled": ("enable", lambda val: not val),
+            "_dynamic": ("type", lambda val: "dynamic" if val else "static"),
+        }
+        attribute_cfg = {}
+        for key, val in state.items():
+            attribute, getter = inverse_getters.get(key, (key.removeprefix("_"), lambda v: v))
+            if attribute in QuantizerAttributeConfig.model_fields:
+                attribute_cfg[attribute] = getter(val)
+        return attribute_cfg
 
     def dequantize(self, inputs: BaseQuantizedTensor | QTensorWrapper):
         """De-quantize a real quantized tensor to a given dtype."""
@@ -413,6 +504,9 @@ class TensorQuantizer(nn.Module):
     def axis(self, value):
         self._axis = value
         self._calibrator._axis = value
+        # A new axis replaces the layout of the block sizes a forward turned into one, which
+        # _block_sizes_to_axis keeps aside after setting its axis.
+        self._consumed_block_sizes = None
 
     @property
     def block_sizes(self):
@@ -423,6 +517,7 @@ class TensorQuantizer(nn.Module):
     def block_sizes(self, value):
         self._axis = None
         self._block_sizes = value
+        self._consumed_block_sizes = None
 
     @property
     def bias(self):
@@ -569,6 +664,11 @@ class TensorQuantizer(nn.Module):
             and self._num_bits == (2, 1)
             and self._block_sizes.get("scale_bits", None) == (4, 3)
         )
+
+    @property
+    def is_nvfp4_fp8_upcast(self):
+        """Check if ``block_sizes`` requests the NVFP4 ``fp8_upcast`` (FP8-read KV cache) simulation."""
+        return bool(self._block_sizes and self._block_sizes.get("fp8_upcast", False))
 
     @property
     def is_nvfp4_static(self):
@@ -861,6 +961,10 @@ class TensorQuantizer(nn.Module):
         elif self._block_sizes.get("scale_bits") == (4, 3):
             # NVFP4 default quantization
             # Return real quantized tensor and store scales inside TensorQuantizer
+            if self.is_nvfp4_fp8_upcast:
+                raise NotImplementedError(
+                    "fp8_upcast is a KV-cache fake-quant mode and is not supported via mtq.compress."
+                )
             if self._block_sizes.get("four_over_six", False):
                 raise NotImplementedError(
                     "NVFP4 Four-Over-Six (4/6) is not supported via mtq.compress: the per-block "
@@ -910,6 +1014,9 @@ class TensorQuantizer(nn.Module):
             if block_size is None:
                 raise ValueError("block size for dynamic quantization not found.")
 
+            # fp8_upcast has no ONNX form; ONNX export writes plain NVFP4 (see _check_onnx_readiness).
+            if self.is_nvfp4_fp8_upcast and not torch.onnx.is_in_onnx_export():
+                return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,
                 block_size,
@@ -957,6 +1064,12 @@ class TensorQuantizer(nn.Module):
             assert hasattr(self, "_amax"), (
                 "Quantizer has not been calibrated. ONNX export requires the quantizer to be"
                 " calibrated. Calibrate and load amax before exporting to ONNX."
+            )
+
+        if self.is_nvfp4_fp8_upcast:
+            warnings.warn(
+                "fp8_upcast has no ONNX form; this quantizer is exported as plain NVFP4, with the"
+                " global scale amax / (6 * 448) and no FP8 rounding."
             )
 
         if self._if_calib:
@@ -1084,8 +1197,13 @@ class TensorQuantizer(nn.Module):
             axis = tuple(k if k >= 0 else k + x.dim() for k in block_sizes if isinstance(k, int))
             self.axis = tuple(i for i in range(x.dim()) if i not in axis) or None
 
-            # remove block_sizes
+            # remove block_sizes, keeping them for the tensor-parallel amax sync and for a later
+            # configuration, so that both treat this quantizer as on a rank that never ran this
+            # forward and still holds them: the axis can read per-tensor (block sizes spanning
+            # every dimension). They are saved with the quantizer's state, so a restored
+            # quantizer keeps them too.
             self._block_sizes = None
+            self._consumed_block_sizes = block_sizes
 
     def _sanitize_export_amax(self, amax: torch.Tensor) -> torch.Tensor:
         """Replace zero/NaN amax entries with ``maxbound`` so exported scales stay positive.
@@ -1155,7 +1273,7 @@ class TensorQuantizer(nn.Module):
         Returns:
             outputs: A Tensor of type output_dtype
         """
-        if DTensor is not None and isinstance(inputs, DTensor):
+        if isinstance(inputs, DTensor):
             # TensorQuantizer only handles regular non-DTensor inputs
             device_mesh, placements = inputs.device_mesh, inputs.placements
             outputs = self.forward(inputs.to_local())
@@ -1168,6 +1286,8 @@ class TensorQuantizer(nn.Module):
         # Early return if nothing is collected during the forward (e.g. MoE)
         if inputs.numel() == 0:
             return inputs
+        # The weight cache keys on this tensor, not on the fresh ones (scaled, padded) made from it below.
+        cache_source = inputs
 
         # Activation scaling for smoothquant
         if self.pre_quant_scale is not None:
@@ -1194,10 +1314,12 @@ class TensorQuantizer(nn.Module):
         if (
             not is_torch_export_mode()
             and not torch.compiler.is_compiling()
-            and GLOBALS.in_onnx_export
+            and torch.onnx.is_in_onnx_export()
         ):
-            # GLOBALS could break TorchDynamo for some Pytorch versions (i.e., 2.3.0)
             self._check_onnx_readiness(inputs)
+
+        # Before _block_sizes_to_axis, which can drop block_sizes and the flag with it.
+        self._check_fp8_upcast()
 
         if self.block_sizes is not None and self._fake_quant:
             # To support the new block_sizes representation for per-channel quantization,
@@ -1233,7 +1355,7 @@ class TensorQuantizer(nn.Module):
                 inputs = inputs.contiguous()
             if self.fake_quant:
                 with same_device_as(inputs):
-                    outputs = self._fake_quantize(inputs)
+                    outputs = cached_fake_quantize(self, inputs, cache_source)
             elif not self._dequantize:
                 outputs = self._real_quantize(inputs)
             else:
@@ -1369,6 +1491,8 @@ class TensorQuantizer(nn.Module):
         If `properties_only` is True, only the quantizer properties such as `num_bits`, `axis` etc are included.
         For restoring the quantizer fully including the parameters and buffers, use `properties_only=False`.
         """
+        if not properties_only and "_local_repair_open" in self.__dict__:
+            raise RuntimeError("Close the active IQ repair policy before saving quantizer state")
         modelopt_state = {}
         for k in self._get_properties_for_modelopt_state():
             modelopt_state[k] = getattr(self, k)
@@ -1400,19 +1524,94 @@ class TensorQuantizer(nn.Module):
                 modelopt_state.get("_pytorch_state_metadata", {})
             )
 
-    def sync_amax_across_distributed_group(self, parallel_group: DistributedProcessGroup):
-        """Synchronize the amax across all ranks in the given group."""
-        if parallel_group.is_initialized() and getattr(self, "_amax", None) is not None:
-            try:
-                dist.all_reduce(self._amax, op=dist.ReduceOp.MAX, group=parallel_group.group)
-            except RuntimeError as e:
-                # This error happens if the distributed backend is using GPU and
-                # the tensor is not on GPU (or vice versa).
-                warnings.warn(
-                    f"Failed to synchronize amax: {e}, probably because the tensor is on a device which is not"
-                    "supported by the current distributed backend. This warning can be ignored"
-                    "if happening during modelopt restore."
+    def sync_amax_across_distributed_group(
+        self, parallel_group: DistributedProcessGroup, state_device: torch.device | None = None
+    ):
+        """Synchronize amax across all ranks in ``parallel_group`` with a MAX all-reduce every rank joins.
+
+        With data-parallel calibration a module can be activated on some ranks but not others (a
+        sparsely-routed MoE expert, or any module a rank's calib batch never exercises), so ``_amax``
+        ends up present on only a SUBSET of the group's ranks. Every rank must still join the
+        collective or the participant set mismatches and NCCL deadlocks.
+
+        The ranks agree on whether anyone calibrated the quantizer from a presence flag, never from
+        the amax value: a calibrated amax can legitimately be zero (an all-zero weight). A quantizer
+        that no rank calibrated keeps no amax, so downstream ``amax is None`` handling still applies.
+        A calibrated amax keeps its own dtype and device, exactly as an in-place reduce leaves it. A rank
+        that never calibrated it adopts the group's amax where it keeps its quantizer state: on a tensor
+        it holds itself, else on ``state_device``, which a caller passes as the device it keeps the
+        module's quantizer state on, else on the collective's device. A one-value amax travels in
+        float32, so a float64 one comes back rounded to float32 precision.
+        """
+        if not parallel_group.is_initialized():
+            return
+        group = parallel_group.group
+        # A fully dynamic quantizer stores no amax on any rank, and a one-rank group reduces to the
+        # local value: both settled by the config, so every rank returns alike.
+        if self._dynamic or dist.get_world_size(group) == 1:
+            return
+        amax = getattr(self, "_amax", None)
+        device = _collective_device(group)
+        # Every rank joins this all-reduce, and its result alone picks what follows, so every rank
+        # issues the same collectives. It carries what only the ranks holding an amax know: whether
+        # any rank calibrated the quantizer, and the size, shape and dtype of each rank's amax. The layout
+        # attributes cannot tell: the forward rewrites ``axis`` and ``block_sizes``, so a rank that
+        # never ran it reads a different layout. One value -- per-tensor, or a dynamic block
+        # quantizer's global scale (NVFP4) -- rides along, so a rank that never calibrated the
+        # quantizer still ends up with it. float32 throughout: NCCL hangs rather than raising when
+        # ranks pair mismatched dtypes, which a group split between calibrated and uncalibrated ranks
+        # otherwise would (Kimi-K3, NVFP4, EP64: 8 ranks held an expert input amax and 56 did not).
+        numel, shape_key, dtype_code = 0, 0, 0  # a rank without an amax holds no elements
+        if amax is not None:
+            numel = amax.numel()
+            # Tells apart shapes of one size, such as (8, 1) and (1, 8). A tuple of ints hashes alike
+            # in every process (a str would not), and the key stays exact in float32, as a numel
+            # above 2**24 may not.
+            shape_key = hash(tuple(amax.shape)) % (1 << 24)
+            dtype_code = _AMAX_DTYPES.index(amax.dtype) + 1 if amax.dtype in _AMAX_DTYPES else 0
+        # MAX turns each [x, -x] pair into x's largest and negated smallest value across the ranks.
+        packed = torch.tensor(
+            [0.0, numel, -numel, shape_key, -shape_key, dtype_code, -dtype_code],
+            dtype=torch.float32,
+            device=device,
+        )
+        if amax is not None and numel == 1:
+            packed[0] = amax.detach().reshape(()).to(device=device, dtype=torch.float32)
+        _all_reduce_amax(packed, group)
+        # One host sync for the flags; the value stays on the device.
+        flags = packed[1:].tolist()
+        max_numel, neg_min_numel, max_shape, neg_min_shape, max_code, neg_min_code = flags
+        if max_numel == 0:
+            return  # no rank calibrated it
+        if max_numel > 1:
+            # A tensor amax (per-channel, static per-block) has a shape only the ranks holding one
+            # know, so the ranks reduce it only when every rank holds one of the same shape and of
+            # the same listed dtype (an unlisted one codes as 0, like a rank without an amax), and
+            # all raise together otherwise.
+            same_shape = -neg_min_numel == max_numel and -neg_min_shape == max_shape
+            if not same_shape or -neg_min_code != max_code or max_code == 0:
+                raise RuntimeError(
+                    f"Cannot amax-sync unevenly-calibrated non-per-tensor quantizer {type(self).__name__}: "
+                    "some ranks hold no amax for it, or one of another shape or dtype, or of a dtype "
+                    "outside the listed ones, and a per-channel / per-block amax is reduced only when "
+                    "every rank holds one alike. Ensure every rank calibrates it (e.g. increase "
+                    "--calib-size)."
                 )
+            assert amax is not None  # every rank holds one
+            reduced = amax.to(device=device)  # the backend's device; a no-op when already there
+            _all_reduce_amax(reduced, group)
+            if reduced is not amax:
+                amax.copy_(reduced)
+            return
+        if amax is not None:
+            amax.copy_(packed[0])
+        else:
+            dtype = _AMAX_DTYPES[int(max_code) - 1] if max_code > 0 else torch.float32
+            held = [
+                t for t in (*self._buffers.values(), *self._parameters.values()) if t is not None
+            ]
+            target = held[0].device if held else (state_device or packed.device)
+            self._set_buffer("_amax", packed[0].to(device=target, dtype=dtype).clone())
 
     @contextlib.contextmanager
     def disable_pre_quant_scale(self):
@@ -1441,6 +1640,28 @@ class TensorQuantizer(nn.Module):
             setattr(self, key, value)
         else:
             self.register_buffer(key, value)
+
+    def _apply(self, fn, recurse=True):
+        """Apply module transforms without rounding a pinned GGML payload's importance.
+
+        A pinned payload is re-encoded under the importance its search was weighted with, and only
+        that exact importance encodes the weight the payload came from to the payload again. Casting
+        a model, as ``model.bfloat16()`` or Megatron's ``Float16Module`` do, moves it but keeps it
+        float32.
+        """
+        # Imported here: ggml/__init__ imports its backend, which imports this module.
+        from ...ggml.common import PINNED_IMPORTANCE_PREFIX
+
+        importance = {
+            key: value
+            for key, value in self._buffers.items()
+            if key.startswith(PINNED_IMPORTANCE_PREFIX) and value is not None
+        }
+        module = super()._apply(fn, recurse=recurse)
+        for key, value in importance.items():
+            if self._buffers[key].dtype != value.dtype:
+                self._buffers[key] = value.to(self._buffers[key].device)
+        return module
 
 
 class HardDisabledTensorQuantizer(TensorQuantizer):
@@ -1506,9 +1727,42 @@ def _to_local(t: torch.Tensor) -> torch.Tensor:
     operates on local tensors (see TensorQuantizer.forward DTensor handling).
     to_local() preserves autograd so gradients flow back to the DTensor parameter.
     """
-    if DTensor is not None and isinstance(t, DTensor):
+    if isinstance(t, DTensor):
         return t.to_local()
     return t
+
+
+# The dtypes a calibrated amax can have, so a rank that never calibrated a quantizer adopts the same one.
+_AMAX_DTYPES = (torch.float32, torch.bfloat16, torch.float16, torch.float64)
+
+
+def _all_reduce_amax(tensor: torch.Tensor, group) -> None:
+    """MAX all-reduce ``tensor`` in place, naming the likely cause of a failure."""
+    try:
+        dist.all_reduce(tensor, op=dist.ReduceOp.MAX, group=group)
+    except RuntimeError as e:
+        raise RuntimeError(
+            f"Failed to synchronize amax across the calibration group: {e}. Common causes: a CUDA OOM "
+            "when NCCL lazily allocates communication buffers under calibration memory pressure (free "
+            "cached activations with gc.collect()/torch.cuda.empty_cache() before the sync, or reduce "
+            "the calibration sequence length / batch size), or an amax on a device the group's "
+            "backend does not serve."
+        ) from e
+
+
+def _collective_device(group) -> torch.device:
+    """The device every rank of ``group`` hands its collectives: CUDA when NCCL serves it, else CPU.
+
+    Derived from the group's backends, which all ranks share, rather than from a local tensor: a rank
+    that never calibrated a quantizer has no amax to ask, and ranks that disagree on the device type
+    reach different backends and hang. Read from the group's configuration, not its name:
+    ``init_process_group()`` without a backend names the group ``undefined`` but configures NCCL for
+    CUDA (``cuda:nccl``, next to ``cpu:gloo`` in some torch builds). A gloo-only group has no CUDA
+    backend at all.
+    """
+    if torch.cuda.is_available() and "nccl" in dist.get_backend_config(group):
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
 
 
 class StaticBlockScaleQuantizer(TensorQuantizer):
@@ -1922,3 +2176,74 @@ class GroupedQuantizer(_QuantizerContainerBase, nn.ModuleList):
 
     def _format_delegated_method_outputs(self, outputs: list[Any]) -> list[Any]:
         return outputs
+
+
+def _is_plain_fake_quant(q: nn.Module) -> TypeGuard[TensorQuantizer]:
+    """Whether ``q(x)`` only fake-quantizes ``x`` with its calibrated amax, in any format.
+
+    Each group rules out something ``TensorQuantizer.forward`` can do that a stacked kernel does not.
+    """
+    return (
+        # Subclasses (e.g. static NVFP4, sequential) quantize differently.
+        type(q) is TensorQuantizer
+        # Fake-quantizing with its calibrated amax, not calibrating.
+        and q.is_enabled
+        and q._if_quant
+        and q._fake_quant
+        and not q._if_calib
+        and not q._use_constant_amax
+        # Nothing applied around the quantization itself.
+        and q.backend is None
+        and q.pre_quant_scale is None
+        and q.bias is None
+        and not q.rotate_is_enabled
+        and not q.rotate_back_is_enabled
+        # Hooks expect the quantizer itself to run, forward and backward.
+        and not (
+            q._forward_hooks or q._forward_pre_hooks or q._backward_hooks or q._backward_pre_hooks
+        )
+    )
+
+
+def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> torch.Tensor | None:
+    """Fake-quantize a stacked weight, ``quantizers[i]`` on ``weight[i]``, in one kernel launch.
+
+    Returns what calling each quantizer on its own slice would, stacked, or ``None`` when no
+    stacked kernel reproduces them exactly; the caller then quantizes slice by slice. The checks
+    every format needs come first. Dynamic block-16 NVFP4 is the only format with a stacked kernel
+    so far; another format adds its own branch after it.
+    """
+    # One local CUDA tensor with a slice per quantizer.
+    if (
+        not quantizers
+        or not weight.is_cuda
+        or isinstance(weight, DTensor)
+        or weight.shape[0] != len(quantizers)
+    ):
+        return None
+    plain = [q for q in quantizers if _is_plain_fake_quant(q)]
+    if len(plain) != len(quantizers):
+        return None
+    # One autograd function quantizes every slice, so they must share its backward.
+    pass_through_bwd = plain[0]._pass_through_bwd
+    if any(q._pass_through_bwd != pass_through_bwd for q in plain):
+        return None
+
+    if tensor_quant._nvfp4_triton_kernel_enabled() and all(
+        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 and not q.is_nvfp4_fp8_upcast
+        for q in plain
+    ):
+        amaxes = []
+        for q in plain:
+            amax = getattr(q, "_amax", None)
+            if amax is None or amax.numel() != 1:  # the kernel takes one per-tensor amax per slice
+                return None
+            # A clipped backward compares weight and amax: in one dtype, type promotion cannot
+            # change it.
+            if not pass_through_bwd and amax.dtype != weight.dtype:
+                return None
+            amaxes.append(amax.reshape(1))
+        return tensor_quant.stacked_nvfp4_fake_quant(
+            weight, torch.cat(amaxes).to(weight.device), pass_through_bwd
+        )
+    return None

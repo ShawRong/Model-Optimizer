@@ -15,15 +15,16 @@
 
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 
 import pytest
 import torch
-import torch.distributed as dist
 from _test_utils.fs_utils import assert_unmodified_tree
 from _test_utils.mlflow import FakeMlflow, pin_tracking_env
-from _test_utils.torch.distributed.utils import init_process
+from _test_utils.torch.distributed.utils import distributed_size_1
+from _test_utils.transient_errors import TRANSIENT_MARKERS, TransientError
 
 import modelopt.torch.opt as mto
 
@@ -41,11 +42,23 @@ def pytest_addoption(parser):
         help="Run manual tests",
     )
     parser.addoption(
+        "--run-nightly",
+        action="store_true",
+        default=False,
+        help="Run nightly tests (skipped on pull requests)",
+    )
+    parser.addoption(
         "--run-release",
         action="store_true",
         default=False,
         help="Run release tests",
     )
+    deploy = parser.getgroup("HF deployment")
+    deploy.addoption(
+        "--deploy-config", help="YAML file containing deployment run/backend overrides"
+    )
+    deploy.addoption("--deploy-tp", type=int, help="Override deployment tensor parallel size")
+    deploy.addoption("--deploy-backend", choices=("vllm", "sglang", "trtllm"))
 
 
 # Default per-test `call` wall-clock cap (seconds) by top-level tests/ subdirectory
@@ -58,14 +71,18 @@ _DEFAULT_TIMEOUT = {
     "gpu_trtllm": 60,
     "gpu_vllm": 60,
     "regression": 180,
-    "unit": 120 if platform.system() == "Windows" else 60,
+    # Tests that spawn processes take 2-3x longer under pytest-xdist: 4 workers and their children
+    # share the 4 vCPUs of a CI runner (test_dist.py::test_data_parallel: 8-15 s serial, 25-35 s with
+    # xdist, over 60 s on a slow runner).
+    "unit": 120,
 }
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip flag-gated tests and apply a default per-test timeout based on the test directory."""
+    """Skip flag-gated tests, apply a default per-test timeout, and rerun transient failures once."""
     skip_marks = [
         ("manual", "--run-manual"),
+        ("nightly", "--run-nightly"),
         ("release", "--run-release"),
     ]
 
@@ -93,6 +110,10 @@ def pytest_collection_modifyitems(config, items):
             )
         item.add_marker(pytest.mark.timeout(_DEFAULT_TIMEOUT[group]))
 
+    for item in items:
+        only_rerun = [TransientError, *map(re.escape, TRANSIENT_MARKERS)]
+        item.add_marker(pytest.mark.flaky(reruns=1, reruns_delay=10, only_rerun=only_rerun))
+
 
 # General Fixtures #################################################################################
 @pytest.fixture
@@ -115,9 +136,9 @@ def cuda_capability():
 
 @pytest.fixture
 def distributed_setup_size_1():
-    init_process(rank=0, size=1, backend="nccl")
-    yield
-    dist.destroy_process_group()
+    # A failed test skips its own cleanup; leftover Megatron groups would fail every later test.
+    with distributed_size_1():
+        yield
 
 
 @pytest.fixture

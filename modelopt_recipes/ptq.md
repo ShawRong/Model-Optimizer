@@ -28,7 +28,7 @@ supported combinations.
 ### The shipped recipes
 
 <details>
-<summary>All 37 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 40 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
@@ -58,17 +58,20 @@ supported combinations.
 | `int4_blockwise_weight_only` | INT4 W4A16, block 128, weights only | none | max |
 | `nvfp4_mlp_weight_only` | NVFP4 W4A16 (block 32), MLP + MoE weights only | none | max |
 | `mxfp4_mlp_weight_only` | MXFP4 W4A16, MLP + MoE weights only | none | none (no calibration) |
-| `iq1_s` | IQ1_S W1A16, MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for fused MoE experts |
+| `iq1_s` | IQ1_S W1A16, MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for weights GPTQ left |
 | `iq1_s_experts_only` | IQ1_S W1A16, MoE routed experts only | none | imatrix |
-| `iq1_m` | IQ1_M W1A16 (1.75 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for fused MoE experts |
+| `iq1_m` | IQ1_M W1A16 (1.75 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for weights GPTQ left |
 | `iq1_m_experts_only` | IQ1_M W1A16 (1.75 bpw), MoE routed experts only | none | imatrix |
-| `iq2_xxs` | IQ2_XXS W2A16 (2.06 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for fused MoE experts |
-| `iq2_xxs_experts_only` | IQ2_XXS W2A16 (2.06 bpw), MoE routed experts only | none | imatrix |
-| `iq2_xs` | IQ2_XS W2A16 (2.31 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for fused MoE experts |
-| `iq2_xs_experts_only` | IQ2_XS W2A16 (2.31 bpw), MoE routed experts only | none | imatrix |
-| `iq2_s` | IQ2_S W2A16 (2.56 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for fused MoE experts |
-| `iq2_s_experts_only` | IQ2_S W2A16 (2.56 bpw), MoE routed experts only | none | imatrix |
+| `iq2_xxs` | IQ2_XXS W2A16 (2.06 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for weights GPTQ left |
+| `iq2_xxs_experts_only` | IQ2_XXS W2A16 (2.06 bpw), MoE routed experts only | none | local Hessian |
+| `iq2_xs` | IQ2_XS W2A16 (2.31 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for weights GPTQ left |
+| `iq2_xs_experts_only` | IQ2_XS W2A16 (2.31 bpw), MoE routed experts only | none | local Hessian |
+| `iq2_s` | IQ2_S W2A16 (2.56 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for weights GPTQ left |
+| `iq2_s_experts_only` | IQ2_S W2A16 (2.56 bpw), MoE routed experts only | none | local Hessian |
 | `q8_0` | Q8_0 W8A16 (8.5 bpw), eligible linears | none | none (no calibration) |
+| `prq1_experts_only` | PRQ1 W1A16 (1.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `prq2_experts_only` | PRQ2 W2A16 (2.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `prq3_experts_only` | PRQ3 W3A16 (3.06 bpw), MoE routed experts only | none | none (no calibration) |
 
 </details>
 
@@ -153,22 +156,32 @@ activations and tensor-core math are what deliver the throughput.
   `conv1d` and the vision branch stay in BF16. The formats trade size against
   accuracy in order: 1.56, 1.75, 2.06, 2.31 and 2.56 bits per weight. Weights are
   calibrated with layerwise GPTQ (`block_size: 256`, `perc_damp: 0.3`), so calibration
-  data is required. GPTQ does not reach fused-MoE experts, so imatrix follows it and
-  weights each expert's search by the tokens routed to it. Quantized weights must have a
+  data is required. GPTQ covers fused-MoE experts too, one Hessian per expert over the tokens
+  routed to it; imatrix follows it for any weight GPTQ leaves. Quantized weights must have a
   final dimension divisible by 256.
   Unified HF export writes the packed GGML blocks; Megatron export additionally
   requires tensor and pipeline parallel sizes of 1, and does not support
   fused-MoE experts.
 - **`iq1_s_experts_only` / `iq1_m_experts_only` / `iq2_xxs_experts_only` /
   `iq2_xs_experts_only` / `iq2_s_experts_only`** — the same IQ formats on the MoE routed
-  experts only (`*.experts.*`, `*block_sparse_moe*`), calibrated with imatrix alone; shared
-  experts, dense layers and attention stay in BF16.
+  experts only (`*.experts.*`, `*block_sparse_moe*`), in one calibration pass; shared experts,
+  dense layers and attention stay in BF16. The IQ1 recipes calibrate with imatrix, which scored
+  higher at IQ1. The IQ2 recipes calibrate with `local_hessian`, which holds every expert weight's
+  Hessian blocks, `in_features` KiB each, on the GPU at once until encoding: 72 GiB over four GPUs
+  on GLM-5.3-Flash, more on larger MoEs, beyond what `hf_ptq.py`'s automatic batch size reserves.
+  If that does not fit, override the algorithm with `{method: imatrix}`.
 - **`q8_0`** — GGML-compatible weight-only quantization on eligible linear layers,
   with BF16 activations; `lm_head`, MoE routers, `conv1d` and the vision branch stay
   in BF16. Q8_0 uses 8.5 bits per weight and requires no calibration data. Quantized
   weights must have a final dimension divisible by 32. Unified HF and Megatron
   export write packed GGML blocks; Megatron requires tensor and pipeline parallel
   sizes of 1 and does not support fused-MoE experts.
+- **`prq1_experts_only` / `prq2_experts_only` / `prq3_experts_only`** — PRQ weight-only
+  quantization on the MoE routed experts only (`*.experts.*`, `*block_sparse_moe*`); shared
+  experts, dense layers and attention stay in BF16. Each vector of 16, 8 or 4 weights is a
+  12- or 16-bit seed whose LCG expansion is a vector of E2M1 values, with a signed E4M3 scale
+  per 128-weight block. The seed search needs no calibration data. Use
+  `--vllm_fakequant_export` to evaluate in vLLM; packed checkpoint export is not supported yet.
 
 ---
 
@@ -257,7 +270,8 @@ How the quantization scales are searched. The default (no suffix) is `max`.
   `input_scale == 1.0`) or to take expert activation calibration out of the
   picture.
 - **`gptq`** (`nvfp4_default-kv_none-gptq`) — GPTQ layerwise calibration of the
-  weight scales; writes layerwise checkpoints. GPTQ is best established for
+  weight scales. Resume checkpointing is opt-in (set `layerwise.checkpoint_dir`;
+  it raises on multi-process jobs, so single-process runs only). GPTQ is best established for
   **INT4 weight-only** quantization; its effectiveness on **NVFP4** weight
   quantization varies model by model — it tends to help most when the other
   recipes show a larger accuracy loss. Applying GPTQ to **MoE** models is still
@@ -469,8 +483,18 @@ checkpoint's** quant config verbatim:
   128x128 block FP8. Attention activations are dynamic; shared and latent
   experts, routers, convolutions, norms, the vision tower, `lm_head`, and KV
   cache remain BF16. Because the 2.8T source uses packed MXFP4 expert tensors,
-  use the calibration-free streaming converter in `examples/kimi/` rather than
-  the in-memory `hf_ptq.py` flow.
+  the calibration-free streaming converter in `examples/kimi/` applies this
+  recipe shard by shard, casting the experts without loading the model. For
+  calibrated PTQ instead, `hf_ptq.py` loads Kimi-K3 expert-parallel under
+  `torchrun`, each rank decompressing its own experts to bf16; its prerequisites
+  are in the Kimi K3 section of `examples/hf_ptq/README.md`.
+- **`models/moonshotai/Kimi-K3.1-Pro/ptq/nvfp4_experts-mxfp8_shared-mxfp8_kda`**
+  mirrors `nvidia/Kimi-K3.1-Pro-NVFP4`: the source MXFP4 routed experts are cast
+  to NVFP4 with activation `input_scale=1.0`, and the KDA attention projections
+  and shared experts use MXFP8 (W8A8, dynamic activations). The MLA attention
+  layers, latent experts, routers, the DSA indexer, the vision tower, `lm_head`,
+  and KV cache remain BF16. Like Kimi-K3, it is applied with the
+  calibration-free streaming converter in `examples/kimi/`.
 - **`models/deepseek-ai/DeepSeek-V4-Pro-0813/ptq/nvfp4_experts_only`** mirrors
   `nvidia/DeepSeek-V4-Pro-0813-NVFP4`: the source MXFP4 routed experts are cast to
   NVFP4 (weights and activations, block 16), while shared experts, attention,

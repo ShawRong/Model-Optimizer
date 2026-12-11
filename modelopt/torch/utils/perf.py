@@ -27,17 +27,32 @@ __all__ = [
     "AccumulatingTimer",
     "Timer",
     "clear_cuda_cache",
+    "get_available_gpu_memory",
     "get_cuda_memory_stats",
+    "get_process_gpus",
     "get_used_gpu_mem_fraction",
     "maybe_clear_cuda_cache",
     "report_memory",
 ]
 
 
+def _empty_cache():
+    # With expandable segments, empty_cache waits for the current GPU's queued work but not for the
+    # others' before unmapping freed memory: from cuda:0 it unmapped cuda:1 memory that kernels
+    # still queued on cuda:1 read, an illegal memory access (PyTorch 2.13 and 2.14).
+    current = torch.cuda.current_device()
+    for gpu in get_process_gpus():
+        if gpu != current:
+            torch.cuda.synchronize(gpu)
+    torch.cuda.empty_cache()
+
+
 def clear_cuda_cache():
-    """Clear the CUDA cache."""
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    """Clear the CUDA cache, once the other GPUs this process uses have finished their queued work."""
+    # Before CUDA is initialized nothing is cached, and asking for the current GPU would initialize
+    # it, or raise in a forked child.
+    if torch.cuda.is_initialized():
+        _empty_cache()
 
 
 _EMPTY_CACHE_CHECK_EVERY = 64
@@ -58,10 +73,10 @@ def maybe_clear_cuda_cache(slack_bytes: int = 4 * 1024**3) -> None:
     if _empty_cache_calls < _EMPTY_CACHE_CHECK_EVERY:
         return
     _empty_cache_calls = 0
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_initialized():
         return
     if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > slack_bytes:
-        torch.cuda.empty_cache()
+        _empty_cache()
 
 
 def get_cuda_memory_stats(device=None):
@@ -89,6 +104,25 @@ def get_used_gpu_mem_fraction(device="cuda:0"):
 
     free_memory, total_memory = torch.cuda.mem_get_info(device)
     return (total_memory - free_memory) / total_memory
+
+
+def get_process_gpus() -> list[int]:
+    """GPUs this process already holds memory on; querying any other would create a context on it."""
+    return [i for i in range(torch.cuda.device_count()) if torch.cuda.memory_reserved(i)]
+
+
+def get_available_gpu_memory(gpu: int) -> int:
+    """Bytes a new allocation on ``gpu`` can get: the driver's free memory and our cached blocks.
+
+    Free pieces of partly used cached blocks are left out: a large allocation cannot use them,
+    and PyTorch cannot hand them back to the driver.
+    """
+    free, _ = torch.cuda.mem_get_info(gpu)
+    stats = torch.cuda.memory_stats(gpu)
+    cached = stats.get("reserved_bytes.all.current", 0) - stats.get(
+        "allocated_bytes.all.current", 0
+    )
+    return free + cached - stats.get("inactive_split_bytes.all.current", 0)
 
 
 def report_memory(name="", rank=0, device=None):

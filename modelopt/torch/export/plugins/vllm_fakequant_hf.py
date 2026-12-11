@@ -45,15 +45,22 @@ from modelopt.torch.quantization.utils import get_quantizer_state_dict
 from modelopt.torch.quantization.utils.core_utils import (
     ModuleNames,
     enable_weight_access_and_writeback,
+    has_accelerate_offload,
     module_name_maps,
+    requires_weight_materialization,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import get_unwrapped_name, safe_save
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import copy_off_index_safetensors
 
 from ..layer_utils import get_experts_list
-from ..quant_utils import get_quantization_format
+from ..quant_utils import (
+    RESIDUE_EXPORT_UNSUPPORTED,
+    get_quantization_format,
+    uses_residue_quantization,
+)
 from ..unified_export_hf import (
+    _check_export_offload,
     _copy_non_model_files_from_source,
     _source_checkpoint,
     collect_shared_input_modules,
@@ -61,11 +68,18 @@ from ..unified_export_hf import (
 )
 
 __all__ = [
+    "QUANTIZER_RECIPE_FORMAT",
+    "QUANTIZER_RECIPE_VERSION",
     "export_hf_vllm_fq_checkpoint",
     "infer_quantizer_prefix_remap",
     "is_weight_quantizer_state_key",
     "merge_amax_tensors_for_group",
 ]
+
+# Header of a versioned exported quantizer recipe (``quant_recipe.yaml``); its ``quantizers`` map HF
+# quantizer names to properties-only ModelOpt quantizer states.
+QUANTIZER_RECIPE_FORMAT = "modelopt_quantizer_recipe"
+QUANTIZER_RECIPE_VERSION = 1
 
 # Matches ``…weight_quantizer``, ``…weight_quantizer.0``, ``…w13_weight_quantizer.0``,
 # and the plural fused-experts form ``…weight_quantizers.0`` (per-expert ModuleList).
@@ -389,7 +403,8 @@ def _enable_writeback_for_group(
     """
     with ExitStack() as stack:
         for m in group:
-            stack.enter_context(enable_weight_access_and_writeback(m, root_model, names))
+            if has_accelerate_offload(m) or requires_weight_materialization(m, root_model, names):
+                stack.enter_context(enable_weight_access_and_writeback(m, root_model, names))
         yield
 
 
@@ -649,6 +664,10 @@ def export_hf_vllm_fq_checkpoint(
             dict materialization. This is destructive — model weights are permanently
             modified and weight quantizers are not re-enabled after export.
     """
+    if uses_residue_quantization(model):
+        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+
+    _check_export_offload(model)
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -694,6 +713,8 @@ def export_hf_vllm_fq_checkpoint(
             # Default path: fakequant into the resmoothed state_dict copy (do not refresh
             # from model.state_dict() or resmooth is lost).
             for module_name, module in model.named_modules():
+                if not isinstance(module, QuantModule):
+                    continue
                 with enable_weight_access_and_writeback(module, model):
                     _fakequant_module_weights(
                         module,

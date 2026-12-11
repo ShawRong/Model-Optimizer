@@ -29,7 +29,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.distill.plugins.huggingface import KDTrainer
 from modelopt.torch.opt.plugins import ModelOptHFTrainer
 from modelopt.torch.opt.plugins.transformers import ModelOptHFArguments
-from modelopt.torch.utils import get_module_device, print_rank_0
+from modelopt.torch.utils import clear_cuda_cache, get_module_device, print_rank_0
 
 from ..nn import TensorQuantizer
 from ..utils import (
@@ -249,21 +249,21 @@ class QATTrainer(ModelOptHFTrainer):
         # Force garbage collection to free up memory
         gc.collect()
 
-        torch.cuda.empty_cache()
+        clear_cuda_cache()
 
         if self.accelerator.is_main_process:
             mtq.print_quant_summary(self.model)
 
     def training_step(self, *args, **kwargs):
         """Training step."""
-        gc.collect()
+        self._collect_garbage(freeze=True)
         if self.quant_cfg is not None and not is_quantized(self.model):
             self._quantize_model()
         return super().training_step(*args, **kwargs)
 
     def prediction_step(self, *args, **kwargs):
         """Prediction step."""
-        gc.collect()
+        self._collect_garbage()
         if self.quant_cfg is not None and not is_quantized(self.model):
             self._quantize_model()
         return super().prediction_step(*args, **kwargs)

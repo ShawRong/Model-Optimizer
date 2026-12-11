@@ -40,21 +40,26 @@ from .model_utils import TiedWeightMap, _release_exported_tensors, get_language_
 from .quant_aware_conversion import build_reverse_name_mapper, revert_quant_config_names
 from .quant_format import FUSION_FREE_FORMATS, QUANTIZATION_NVFP4
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _postprocess_single_tensor,
     get_quant_config,
     get_quantization_format,
     seed_carried_over_exclusions,
+    uses_prq_quantization,
 )
 from .registry import ExportContext, PrepareMoEInputsRegistry
 from .unified_export_hf import (
+    _backends_to_convert,
     _dispatch_export_handler,
     _fuse_shared_input_modules,
     _prepare_moe_inputs,
     _resolve_export_dtype,
+    _source_checkpoint,
     _write_hf_export_config,
     collect_shared_input_modules,
     save_non_weight_artifacts,
+    unplaced_keys_for,
 )
 from .unified_export_hf_streaming import _assert_no_split_rules
 
@@ -136,6 +141,14 @@ def assert_formats_supported(module: nn.Module, scope: str) -> None:
 
 def assert_layerwise_export_supported(model: nn.Module) -> None:
     """Raise unless per-layer export is valid for this model."""
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
+    if backends := _backends_to_convert(model):
+        raise NotImplementedError(
+            f"layerwise export does not run the export converters that the quantizers of the "
+            f"backends {sorted(backends)} need. Export the model with export_hf_checkpoint() "
+            "after a calibration without layerwise export."
+        )
     assert_formats_supported(model, "before calibration")
 
     tied = _tied_quantized_modules(model)
@@ -181,6 +194,7 @@ class LayerwiseExporter:
         self._dtype = dtype
         self._bound = False
         self._finalized = False
+        self._source_key_snapshot: tuple[str, list[str]] | None = None
         self._announced_on: list[nn.Module] = []
         # A VLM calibrates its language model but exports the whole thing, so announce on
         # both: whichever of the two mtq.quantize is handed will find this exporter.
@@ -271,6 +285,11 @@ class LayerwiseExporter:
                 f"Reverse name mapper unavailable ({exc}); exported tensor names may not "
                 "match the original HF hub checkpoint."
             )
+
+        # Packing removes fused source parameters; account for them while the tree is intact.
+        source = _source_checkpoint(model)
+        if source and Path(source).is_dir():
+            self._source_key_snapshot = (str(source), unplaced_keys_for(model, source))
 
         self._bound = True
 

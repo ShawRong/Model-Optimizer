@@ -14,11 +14,14 @@
 # limitations under the License.
 import copy
 import json
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.utils import SmallQKVModel, ToyModel
 from _test_utils.torch.misc import minimum_sm
 from _test_utils.torch.quantization.tied_modules import (
@@ -27,7 +30,7 @@ from _test_utils.torch.quantization.tied_modules import (
 )
 from _test_utils.torch.transformers_models import get_tiny_llama
 from safetensors.torch import load_file
-from torch.distributed._composable.fsdp import fully_shard
+from torch.distributed.fsdp import fully_shard
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -36,15 +39,18 @@ from modelopt.torch.export.model_utils import TiedWeightMap
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
     _export_transformers_checkpoint,
+    export_hf_checkpoint,
     requantize_resmooth_fused_llm_layers,
 )
 from modelopt.torch.export.unified_export_hf_streaming import _export_fsdp2_checkpoint_streaming
 from modelopt.torch.quantization.utils import (
+    core_utils,
     enable_weight_access_and_writeback,
     fsdp2_aware_weight_update,
     module_name_maps,
     patch_fsdp_mp_dtypes,
 )
+from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
 def _update_weight_test(rank, size):
@@ -81,6 +87,35 @@ def _update_weight_test(rank, size):
         model.linears.reshard()
         output = model(torch.randn(4, 4).to(model.linears.weight.device))
         assert torch.allclose(torch.zeros(4, 4).to(output.device).to(output.dtype), output)
+
+
+def _update_weight_error_propagates_test(rank, size):
+    """A setup error must propagate unchanged and leave the FSDP param group intact."""
+    with patch_fsdp_mp_dtypes():
+        model = ToyModel(dims=[4, 4], bias=False).to("cuda")
+        fully_shard(model.linears)
+        fully_shard(model)
+
+        torch.distributed.barrier()
+
+        class _SentinelError(RuntimeError):
+            pass
+
+        def _raise(*args, **kwargs):
+            raise _SentinelError
+
+        param_group = fully_shard.state(model.linears)._fsdp_param_group
+        fsdp_params = list(param_group.fsdp_params)
+
+        # The unshard failure stands in for an OOM.
+        for target, attr in [(model.linears, "unshard"), (core_utils, "create_fsdp_param_mapping")]:
+            with (
+                patch.object(target, attr, _raise),
+                pytest.raises(_SentinelError),
+                fsdp2_aware_weight_update(model, model.linears),
+            ):
+                pass
+            assert param_group.fsdp_params == fsdp_params
 
 
 def _compress_weight_test(rank, size):
@@ -146,13 +181,16 @@ def _fuse_layers(rank, size, quant_config, bias):
         def calib_fn(x):
             return x(calib_data)
 
-        # Shard model
-        fully_shard(model)
-        torch.distributed.barrier()
+        # AWQ calibration of a model sharded over several ranks is refused: there, shard after it.
+        awq_on_ranks = size > 1 and "awq" in str(quant_config.get("algorithm"))
+        if not awq_on_ranks:
+            fully_shard(model)
+            torch.distributed.barrier()
 
-        # Quantize model
         mtq.quantize(model, quant_config, calib_fn)
         mtq.quantize(non_fsdp_model, quant_config, calib_fn)
+        if awq_on_ranks:
+            fully_shard(model)
 
         torch.distributed.barrier()
 
@@ -186,13 +224,16 @@ def _export_quantized_weight_test(rank, size, quant_config, bias):
         def calib_fn(x):
             return x(calib_data)
 
-        # Shard model
-        fully_shard(model)
-        torch.distributed.barrier()
+        # AWQ calibration of a model sharded over several ranks is refused: there, shard after it.
+        awq_on_ranks = size > 1 and "awq" in str(quant_config.get("algorithm"))
+        if not awq_on_ranks:
+            fully_shard(model)
+            torch.distributed.barrier()
 
-        # Quantize model
         mtq.quantize(model, quant_config, calib_fn)
         mtq.quantize(non_fsdp_model, quant_config, calib_fn)
+        if awq_on_ranks:
+            fully_shard(model)
 
         torch.distributed.barrier()
 
@@ -262,6 +303,10 @@ def test_fsdp2_weight_update_context_for_export(dist_workers):
     dist_workers.run(_update_weight_test)
 
 
+def test_fsdp2_weight_update_context_error_propagates(dist_workers):
+    dist_workers.run(_update_weight_error_propagates_test)
+
+
 @pytest.mark.parametrize(
     "quant_config",
     [
@@ -270,7 +315,7 @@ def test_fsdp2_weight_update_context_for_export(dist_workers):
         mtq.FP8_DEFAULT_CFG,
         mtq.NVFP4_DEFAULT_CFG,
         mtq.NVFP4_AWQ_LITE_CFG,
-        # mtq.W4A8_AWQ_BETA_CFG, #TODO: Fix unit test for this case
+        mtq.W4A8_AWQ_BETA_CFG,
         # mtq.FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG, #TODO: Fix unit test for this case
         mtq.W4A8_MXFP4_FP8_CFG,
         # NVFP4_MLP_ONLY_CFG is omitted: SmallQKVModel has no MLP, so that config matched
@@ -292,7 +337,7 @@ def test_fsdp2_weight_update_context_for_fuse_layers(dist_workers, quant_config,
         mtq.FP8_DEFAULT_CFG,
         mtq.NVFP4_DEFAULT_CFG,
         mtq.NVFP4_AWQ_LITE_CFG,
-        # mtq.W4A8_AWQ_BETA_CFG, #TODO: Fix unit test for this case
+        mtq.W4A8_AWQ_BETA_CFG,
         # mtq.FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG, #TODO: Fix unit test for this case
         mtq.W4A8_MXFP4_FP8_CFG,
         # NVFP4_MLP_ONLY_CFG is omitted: SmallQKVModel has no MLP, so that config matched
@@ -462,4 +507,81 @@ def test_fsdp2_streaming_export_matches_reference(dist_workers, tmp_path, quant_
             export_dir=str(tmp_path),
             quant_config=quant_config,
         )
+    )
+
+
+def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir, direct, writer, wrapped):
+    # Accelerate is optional; this worker is only launched after the guarded parent test.
+    from accelerate import cpu_offload
+
+    from modelopt.torch.export import export_hf_vllm_fq_checkpoint
+
+    model = get_tiny_llama(dtype=torch.float32).cuda().eval()
+    if wrapped:
+        fully_shard(model.model.layers[0])
+    set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
+    if not direct or rank == 0:
+        cpu_offload(
+            model.model.layers[1],
+            execution_device=torch.device("cuda", torch.cuda.current_device()),
+        )
+    with ExitStack() as stack:
+        if rank == 0:
+            stack.enter_context(
+                enable_weight_access_and_writeback(
+                    model.model.layers[1].mlp.down_proj, model, writeback=False
+                )
+            )
+        parameters = tuple(model.parameters())
+        refused = False
+        with bounded_collectives(5):
+            try:
+                if writer == "vllm":
+                    export_hf_vllm_fq_checkpoint(model, export_dir=tmp_dir)
+                elif direct:
+                    _export_transformers_checkpoint(model, dtype=torch.float32)
+                else:
+                    export_hf_checkpoint(model, export_dir=tmp_dir)
+            except NotImplementedError as error:
+                refused = "weight-access window" in str(error)
+        assert refused
+        assert all(
+            actual is original
+            for actual, original in zip(model.parameters(), parameters, strict=True)
+        )
+        assert not tmp_dir.exists()
+    # Closing a window restores the offload flag; public dispatch must still agree across ranks.
+    parameters = tuple(model.parameters())
+    refused = False
+    with bounded_collectives(5):
+        try:
+            if writer == "vllm":
+                export_hf_vllm_fq_checkpoint(model, export_dir=tmp_dir)
+            else:
+                export_hf_checkpoint(model, export_dir=tmp_dir)
+        except NotImplementedError:
+            refused = True
+    assert refused
+    assert all(
+        actual is original for actual, original in zip(model.parameters(), parameters, strict=True)
+    )
+    assert not tmp_dir.exists()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("writer", ["hf", "vllm"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_fsdp_export_refuses_one_ranks_suspended_offload_before_mutation(
+    need_2_gpus, dist_workers, tmp_path, direct, writer, wrapped, monkeypatch
+):
+    pytest.importorskip("accelerate")
+    pytest.importorskip("transformers")
+    monkeypatch.setattr(dist_workers, "job_timeout", 45)
+    monkeypatch.setattr(dist_workers, "failure_grace", 2)
+    dist_workers.run(
+        _one_rank_has_suspended_fsdp_offload_job,
+        tmp_dir=tmp_path / "export",
+        direct=direct,
+        writer=writer,
+        wrapped=wrapped,
     )

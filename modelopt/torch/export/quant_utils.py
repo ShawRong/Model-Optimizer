@@ -17,8 +17,10 @@
 
 import fnmatch
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Generator
+from itertools import chain
 from typing import Any
 from warnings import warn
 
@@ -41,14 +43,21 @@ from modelopt.torch.quantization.qtensor import (
     NVFP4QTensor,
     QTensorWrapper,
 )
+from modelopt.torch.quantization.qtensor.base_qtensor import _refuse_dtensor
 from modelopt.torch.quantization.utils import (
     quantizer_attr_names,
     representative_weight_quantizer,
     weight_attr_names,
 )
-from modelopt.torch.utils import clear_cuda_cache
+from modelopt.torch.quantization.utils.core_utils import _weight_quantizer_container
+from modelopt.torch.utils import clear_cuda_cache, warn_rank_0
 
-from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
+from ..quantization.nn import (
+    NVFP4StaticQuantizer,
+    ResidueQuantLinear,
+    SequentialQuantizer,
+    TensorQuantizer,
+)
 from .model_utils import TiedWeightMap, get_language_model_from_vl
 from .quant_format import (
     GGML_FORMATS,
@@ -75,6 +84,7 @@ from .quant_format import (
     QUANTIZATION_W4A8_NVFP4_FP8,
     QUANTIZATION_W4A16_MXFP4,
     QUANTIZATION_W4A16_NVFP4,
+    STATIC_INPUT_SCALE_FORMATS,
 )
 
 logger = logging.getLogger(__name__)
@@ -299,13 +309,18 @@ def get_kv_cache_bias(kv_module: nn.Module) -> list[torch.Tensor]:
 
 
 def get_kv_cache_scaling_factor(
-    self_attention_module: nn.Module, clamp_fp8_scales: bool = True
+    self_attention_module: nn.Module,
+    clamp_fp8_scales: bool = True,
+    *,
+    resolve_constant_amax: bool = False,
 ) -> list[torch.Tensor | None]:
     """Get the K and V BMM scaling factors for the self attention module.
 
     Args:
         self_attention_module: The self attention module to get the K and V BMM scaling factors from.
         clamp_fp8_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+        resolve_constant_amax: Resolve fixed forward ranges for functional capture. Defaults to
+            False to preserve legacy exporters' omission of stateless scales.
 
     Returns:
         The K and V BMM scaling factors.
@@ -315,10 +330,35 @@ def get_kv_cache_scaling_factor(
     ):
         return [None, None]
 
-    scaling_factors = [
-        get_scaling_factor(getattr(self_attention_module, quantizer))
-        for quantizer in ("k_bmm_quantizer", "v_bmm_quantizer")
-    ]
+    # Both FP8 and NVFP4 cache scales are amax / 448, as the HF exporter writes them and
+    # vLLM / TensorRT-LLM read them.
+    scaling_factors = []
+    quantizers = [self_attention_module.k_bmm_quantizer, self_attention_module.v_bmm_quantizer]
+    reference = None
+    if resolve_constant_amax:
+        reference = next(
+            (
+                quantizer.amax
+                for quantizer in quantizers
+                if quantizer.is_enabled
+                and not quantizer._use_constant_amax
+                and quantizer.amax is not None
+            ),
+            None,
+        )
+        if reference is None:
+            reference = next(
+                chain(self_attention_module.parameters(), self_attention_module.buffers()),
+                torch.empty(0),
+            )
+    for quantizer in quantizers:
+        if not quantizer.is_enabled:
+            amax = None
+        elif resolve_constant_amax and quantizer._use_constant_amax and not quantizer.is_mx_format:
+            amax = quantizer._get_amax(reference).reshape(1)
+        else:
+            amax = quantizer.export_amax()
+        scaling_factors.append(None if amax is None else amax.float() / 448.0)
 
     # For FP8, we recommend default KV-cache scaling factor to be 1. The
     # asymmetric format applies this only to K; V remains NVFP4.
@@ -335,7 +375,9 @@ def get_kv_cache_scaling_factor(
         factor = scaling_factors[i]
         if factor is None:
             continue
-        if _has_large_fp8_scale(factor):
+        if not (
+            resolve_constant_amax and quantizers[i]._use_constant_amax
+        ) and _has_large_fp8_scale(factor):
             warn(
                 "Warning: Large KV activation detected. "
                 "Quantized KV cache may lead to higher accuracy drop."
@@ -429,8 +471,10 @@ def _compute_kv_cache_dtype(
 
 def get_weight_block_size(module: nn.Module, weight_name: str = "weight") -> int:
     """Returns the weight block size."""
-    weight_quantizer = representative_weight_quantizer(module, weight_name)
+    return _quantizer_block_size(representative_weight_quantizer(module, weight_name))
 
+
+def _quantizer_block_size(weight_quantizer) -> int:
     if weight_quantizer is None:
         return 0
 
@@ -470,6 +514,35 @@ def uses_iq_quantization(module) -> bool:
     return any(uses_iq_quantization(child) for _, child in module.named_children())
 
 
+RESIDUE_EXPORT_UNSUPPORTED = (
+    "Residue deployment export is unsupported by this exporter. "
+    "Use modelopt.torch.opt.save() to save a restorable ModelOpt checkpoint."
+)
+
+
+def uses_residue_quantization(module: nn.Module) -> bool:
+    """Whether the model contains a Linear with residue channels."""
+    return any(isinstance(child, ResidueQuantLinear) for child in module.modules())
+
+
+PRQ_EXPORT_UNSUPPORTED = (
+    "Packed PRQ checkpoint export is not supported yet; export a fake-quant checkpoint instead "
+    "(hf_ptq.py --vllm_fakequant_export)."
+)
+
+
+def uses_prq_quantization(module: nn.Module) -> bool:
+    """Whether any enabled quantizer in ``module`` uses the PRQ backend.
+
+    ``get_quantization_format`` maps PRQ layers to ``QUANTIZATION_NONE``, so the packed exporters
+    check this to refuse a PRQ model instead of exporting its layers unquantized.
+    """
+    return any(
+        isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
+        for m in module.modules()
+    )
+
+
 def _get_quantization_from_quantizers(
     layer: nn.Module,
     weight_quantizer: TensorQuantizer | SequentialQuantizer | None,
@@ -477,6 +550,17 @@ def _get_quantization_from_quantizers(
 ) -> str | None:
     if weight_quantizer is None or not weight_quantizer.is_enabled:
         return QUANTIZATION_NONE
+
+    # Every weight export resolves its format here. fp8_upcast simulates an engine reading an
+    # NVFP4 KV cache as FP8; no weight or activation scale stores that. Containers hold the flag
+    # on their children.
+    for parent in (weight_quantizer, input_quantizer):
+        children = parent if isinstance(parent, SequentialQuantizer) else [parent]
+        if any(
+            q is not None and getattr(q, "is_nvfp4_fp8_upcast", False) and q.is_enabled
+            for q in children
+        ):
+            raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
 
     if isinstance(weight_quantizer, SequentialQuantizer):
         assert (
@@ -490,6 +574,10 @@ def _get_quantization_from_quantizers(
             and weight_quantizer[0].block_sizes[-1] > 0
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
+
+    if getattr(weight_quantizer, "backend", None) == "prq":
+        # No packed PRQ format yet: the packed exporters refuse PRQ via uses_prq_quantization.
+        return QUANTIZATION_NONE
 
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":
@@ -669,8 +757,49 @@ def _prefix_wildcard_summarize_exclude_modules(unquantized_layers, quantized_lay
     return res_summary
 
 
-def process_layer_quant_config(layer_config_dict):
-    """Processes per layer quantization information for TRTLLM export to quant_cfg.json."""
+def _warn_routed_experts_in_mixed_formats(layer_formats: dict[str, tuple[str, int] | None]):
+    """Warn once about every MoE layer whose routed experts aren't all quantized in one format.
+
+    ``layer_formats`` maps layer names to their ``(format, group size)``, None if unquantized.
+    vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module (the first
+    entry they find), so experts quantized otherwise load in the wrong format. Experts with a GGML
+    format are deployed through llama.cpp-style conversion instead, which takes each projection's
+    own (e.g. IQ2_S gate/up with NVFP4 down).
+    """
+    formats: dict[str, set[tuple[str, int] | None]] = defaultdict(set)
+    for name, fmt in layer_formats.items():
+        if match := re.fullmatch(r"(.*\.experts)(?:\.\d+)?\.[^.]+", name):
+            formats[match[1]].add(fmt)
+    mixed = [
+        f"{experts} as "
+        + ", ".join(
+            sorted(
+                "unquantized" if f is None else f"{f[0]} (group size {f[1]})" if f[1] else f[0]
+                for f in found
+            )
+        )
+        for experts, found in formats.items()
+        if len(found) > 1 and not any(f and f[0].lower() in GGML_FORMATS for f in found)
+    ]
+    if mixed:
+        more = f" and {len(mixed) - 3} more MoE layers" if len(mixed) > 3 else ""
+        warn_rank_0(
+            "This checkpoint will not load correctly in vLLM, TensorRT-LLM or SGLang (load errors "
+            "or wrong outputs): they apply one quantization format to a MoE layer's whole experts "
+            "module, but these routed experts are quantized in more than one format: "
+            f"{'; '.join(mixed[:3])}{more}. Quantize each layer's routed experts alike to deploy "
+            "it there."
+        )
+
+
+def process_layer_quant_config(
+    layer_config_dict, expert_formats=None, *, force_mixed_precision: bool = False
+):
+    """Build deployment metadata, retaining a per-layer map when explicitly requested.
+
+    ``expert_formats`` adds the per-expert formats of fused-experts containers, which
+    ``layer_config_dict`` records as one entry, to the mixed-format experts warning.
+    """
     per_layer_config: dict[str, Any] = {
         "quant_algo": None,
         "kv_cache_quant_algo": None,
@@ -683,12 +812,14 @@ def process_layer_quant_config(layer_config_dict):
     exclude_modules = []
 
     for k, v in layer_config_dict.items():
-        if "awq_block_size" in k:
+        if "awq_block_size" in k or k.endswith(".pre_quant_scale"):
             continue
 
         # Get layer name for constructing quantized_layers dictionary under per_layer_config
         prefix = ".".join(k.rsplit(".", 1)[:-1])
         awq_key = prefix + ".awq_block_size"
+        # Only promise the tensor for layers that have one (see ``_has_pre_quant_scale``).
+        has_pre_quant_scale = layer_config_dict.get(prefix + ".pre_quant_scale", True)
 
         # Get the corresponding AWQ block size
         block_size_value = layer_config_dict.get(awq_key, 0)
@@ -707,14 +838,14 @@ def process_layer_quant_config(layer_config_dict):
                 "quant_algo": "W4A16_AWQ",
                 "group_size": block_size_value,
                 "has_zero_point": False,
-                "pre_quant_scale": True,
+                "pre_quant_scale": has_pre_quant_scale,
             }
         elif v == "w4a8_awq":
             layer_config = {
                 "quant_algo": "W4A8_AWQ",
                 "group_size": block_size_value,
                 "has_zero_point": False,
-                "pre_quant_scale": True,
+                "pre_quant_scale": has_pre_quant_scale,
             }
         elif v == "int8_wo":
             layer_config = {"quant_algo": "W8A16"}
@@ -791,8 +922,17 @@ def process_layer_quant_config(layer_config_dict):
         else:
             exclude_modules.append(prefix)
 
-    # If we have more than one quantization format, infer MIXED_PRECISION
-    if len(quantization_formats) > 1:
+    _warn_routed_experts_in_mixed_formats(
+        {
+            name: (config["quant_algo"], config.get("group_size"))
+            for name, config in per_layer_config["quantized_layers"].items()
+        }
+        | dict.fromkeys(exclude_modules)
+        | (expert_formats or {})
+    )
+
+    # Keep the canonical layer descriptors for mixed formats or an explicit opt-in.
+    if len(quantization_formats) > 1 or (force_mixed_precision and quantization_formats):
         per_layer_config["quant_algo"] = "MIXED_PRECISION"
         per_layer_config["exclude_modules"] = sorted(
             _prefix_wildcard_summarize_exclude_modules(
@@ -823,6 +963,7 @@ def _validate_int4_block_size(in_dim, block_size):
 
 def pack_int4_in_uint8(weight, weights_scaling_factor, block_size):
     """Packs the INT4 weights into uint8 tensor."""
+    _refuse_dtensor(weight, "INT4 packing")
     out_dim = weight.shape[-2]
     assert out_dim % 2 == 0, f"Cannot pack weight. Out dimension {out_dim} is not an even number."
     in_dim = weight.shape[-1]
@@ -846,7 +987,7 @@ def pack_int4_in_uint8(weight, weights_scaling_factor, block_size):
         # Pack two 4-bit values (val0,val1) into a single byte:
         val0 = transpose[..., 0] & 0x0F
         val1 = transpose[..., 1] & 0x0F
-        packed_byte = val0 | (val1 << 4)
+        packed_byte = val0 | torch.bitwise_left_shift(val1, 4)
 
         # Transpose back to the shape (experts, out_dim // 2, in_dim)
         return packed_byte.permute(0, 2, 1).contiguous().view(torch.uint8)
@@ -859,7 +1000,7 @@ def pack_int4_in_uint8(weight, weights_scaling_factor, block_size):
         # Pack two 4-bit values into one byte
         val0 = reshaped[..., 0] & 0x0F
         val1 = reshaped[..., 1] & 0x0F
-        packed_byte = val0 | (val1 << 4)
+        packed_byte = val0 | torch.bitwise_left_shift(val1, 4)
 
         # Return shape (out_dim // 2, in_dim)
         return packed_byte.T.contiguous().view(torch.uint8)
@@ -897,6 +1038,10 @@ def to_quantized_weight(
             # Clear GPU cache to avoid pontential GPU OOM issues for large models.
             clear_cuda_cache()
             return (weight / weights_scaling_factor.unsqueeze(-1)).to(torch.float8_e4m3fn)
+        # A 0-d scale would not promote a bf16 weight, so the division would round in bf16 instead of
+        # float32 like fake quantization. A 1-d scale promotes in-kernel, without a float32 copy.
+        if weights_scaling_factor.dim() == 0:
+            weights_scaling_factor = weights_scaling_factor.reshape(1)
         return (weight / weights_scaling_factor).to(torch.float8_e4m3fn)
 
     if quantization in [QUANTIZATION_INT8_SQ, QUANTIZATION_INT8_WO]:
@@ -1014,6 +1159,8 @@ _BASE_SKIP_KEYS: tuple[str, ...] = (
     "weight_shape",
     # The GGML payload GPTQ pins to a weight quantizer; the exported weight already holds it.
     "_ggml_pinned_",
+    # The importance that payload's search used, which only re-encoding during QAD needs.
+    "_ggml_importance_",
 )
 
 
@@ -1706,7 +1853,7 @@ def _get_carried_over_module_names(model: nn.Module) -> list[str]:
 
     Prefers ``_modelopt_carried_over_names``, which the export records once it knows what it
     actually wrote -- carried tensors plus the off-index weight files copied verbatim. Those files
-    are never ``unexpected_keys``, so the unplaced list alone would miss GLM-4.7's
+    are never among the unplaced source keys, so the unplaced list alone would miss GLM-4.7's
     ``mtp.safetensors`` and leave its tensors in the export with nothing in ``exclude_modules``.
 
     A state-dict key is ``<module path>.<parameter name>``, so the owning module is the key with
@@ -1757,9 +1904,73 @@ def _get_unquantized_moe_router_names(model: nn.Module) -> list[str]:
     return router_names
 
 
+def _get_uncalibrated_static_input_module_names(model: nn.Module) -> list[str]:
+    """Return the names of modules whose static input quantizer has no calibrated amax.
+
+    Their format declares an ``input_scale`` in the checkpoint, which export can only take from
+    calibration, so a module the calibration forward never ran would be exported without it.
+    """
+    module_names = []
+    for name, module in model.named_modules():
+        for weight_name in weight_attr_names(module):
+            input_quantizer = getattr(
+                module, quantizer_attr_names(weight_name).input_quantizer, None
+            )
+            if (
+                isinstance(input_quantizer, TensorQuantizer)
+                and input_quantizer.is_enabled
+                and not (input_quantizer._dynamic or input_quantizer.is_mx_format)
+                and not input_quantizer._use_constant_amax
+                and input_quantizer.amax is None
+                and _get_quantization_from_quantizers(
+                    module, representative_weight_quantizer(module, weight_name), input_quantizer
+                )
+                in STATIC_INPUT_SCALE_FORMATS
+            ):
+                module_names.append(name)
+                break
+    return module_names
+
+
+def _has_pre_quant_scale(module: nn.Module, weight_names: list[str]) -> bool:
+    """Whether the export writes a ``pre_quant_scale`` for ``module``.
+
+    AWQ leaves it on every input quantizer of the module, or fuses it into a sibling and marks the
+    module (loaders accept the missing tensor there). Without AWQ (max calibration) there is none,
+    even though the INT4 label is ``*_AWQ``. Fused experts never get one: AWQ skips them and
+    ``_export_fused_experts`` does not write the scale even if an input quantizer held one.
+    """
+    if any(hasattr(module, f"{wn}_weight_quantizers") for wn in weight_names):
+        return False
+    return getattr(module, "fused_with_prequant", False) or (
+        bool(weight_names)
+        and all(
+            hasattr(
+                getattr(module, quantizer_attr_names(wn).input_quantizer, None), "_pre_quant_scale"
+            )
+            for wn in weight_names
+        )
+    )
+
+
+def _fused_experts_formats(module: nn.Module) -> dict[str, list[tuple[str, int] | None]]:
+    """Each fused-experts projection's per-expert ``(format, block size)``, None if unquantized."""
+    formats: dict[str, list[tuple[str, int] | None]] = {}
+    for weight_name in weight_attr_names(module):
+        quantizers = _weight_quantizer_container(module, weight_name)
+        input_quantizer = getattr(module, quantizer_attr_names(weight_name).input_quantizer, None)
+        formats[weight_name] = []
+        for quantizer in quantizers if isinstance(quantizers, nn.ModuleList) else [quantizers]:
+            fmt = _get_quantization_from_quantizers(module, quantizer, input_quantizer)
+            formats[weight_name].append((fmt and (fmt, _quantizer_block_size(quantizer))) or None)
+    return formats
+
+
 def get_quant_config(
     model: nn.Module,
     is_modelopt_qlora: bool = False,
+    *,
+    include_kv_cache: bool = True,
 ) -> dict[str, Any]:
     """Generate quantization config for a model.
 
@@ -1769,6 +1980,8 @@ def get_quant_config(
     Args:
         model: The PyTorch model to make config for.
         is_modelopt_qlora: Whether the model is a modelopt-trained QLoRA model.
+        include_kv_cache: Infer KV-cache metadata from attention quantizers. Disable
+            for diffusion models, whose attention quantizers do not represent a cache.
 
     Returns:
         Dictionary containing the quantization configuration
@@ -1795,6 +2008,7 @@ def get_quant_config(
     # Layer config dict holds quantization format of each layer.
     # It also holds awq_block_size information for applicable layers.
     layer_config_dict = {}
+    fused_expert_formats: dict[str, tuple[str, int] | None] = {}
 
     kv_cache_formats: set[str] = set()
     kv_cache_quantized_layers: dict[str, dict[str, str]] = {}
@@ -1820,6 +2034,15 @@ def get_quant_config(
         )
 
         if has_quantizers and not skip_layer:
+            if name.endswith(".experts"):
+                # A fused-experts container gets one entry below, so pass each expert's own.
+                fused_expert_formats.update(
+                    {
+                        f"{name}.{i}.{proj}": fmt
+                        for proj, fmts in _fused_experts_formats(module).items()
+                        for i, fmt in enumerate(fmts)
+                    }
+                )
             quantization_format = get_quantization_format(module)
 
             # For MoE expert modules, we need to extract block size from the correct weight quantizer
@@ -1869,6 +2092,11 @@ def get_quant_config(
             # Construct per layer config dictionary
             layer_config_dict[name + ".quantization"] = quantization_format
             layer_config_dict[name + ".awq_block_size"] = block_size
+            if quantization_format in (
+                QUANTIZATION_INT4_AWQ,
+                QUANTIZATION_W4A8_AWQ,
+            ) and not _has_pre_quant_scale(module, weight_names):
+                layer_config_dict[name + ".pre_quant_scale"] = False
 
         # Find kv cache quant format
         is_language_model_module = (
@@ -1885,7 +2113,7 @@ def get_quant_config(
             for quantizer in (k_quantizer, v_quantizer, output_quantizer)
             if is_kv_boundary and quantizer is not None and quantizer.is_enabled
         ]
-        if enabled_kv_quantizers and is_language_model_module:
+        if include_kv_cache and enabled_kv_quantizers and is_language_model_module:
             module_kv_quant = get_kv_cache_dtype(module)
             if module_kv_quant != QUANTIZATION_NONE:
                 kv_cache_formats.add(module_kv_quant)
@@ -1908,7 +2136,9 @@ def get_quant_config(
         layer_config_dict.setdefault(router_name + ".quantization", QUANTIZATION_NONE)
 
     # Process per layer quantization config dict
-    quant_config["quantization"].update(process_layer_quant_config(layer_config_dict))
+    quant_config["quantization"].update(
+        process_layer_quant_config(layer_config_dict, fused_expert_formats)
+    )
 
     # Carried weights are seeded AFTER the per-layer pass, through the same helper the layerwise
     # exporter calls. Seeding them into layer_config_dict instead would route them through

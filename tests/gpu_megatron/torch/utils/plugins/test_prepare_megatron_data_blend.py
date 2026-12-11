@@ -24,11 +24,13 @@ from unittest.mock import Mock
 import huggingface_hub
 import pytest
 import yaml
+from datasets import Dataset, load_dataset
 
 from modelopt.torch.utils.plugins.prepare_megatron_data_blend import main
 
 # The plugins package re-exports the function under the module's name, so import the module itself.
 blend_module = importlib.import_module("modelopt.torch.utils.plugins.prepare_megatron_data_blend")
+chat_blend_module = importlib.import_module("modelopt.torch.utils.plugins._chat_blend")
 
 
 def _setup_test(
@@ -176,8 +178,12 @@ def test_to_chat_handles_all_row_shapes():
     msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
     assert blend_module._to_chat({"messages": msgs}, "messages") == {"messages": msgs}
     assert blend_module._to_chat({"messages": []}, "messages") is None
-    # Nothing would be trained under assistant-only loss.
+    assert blend_module._to_chat({"messages": "hello"}, "messages") is None
+    # Nothing would be trained under assistant-only loss; loss_mode full trains the user turn.
     assert blend_module._to_chat({"messages": msgs[:1]}, "messages") is None
+    assert blend_module._to_chat({"messages": msgs[:1]}, "messages", loss_mode="full") == {
+        "messages": msgs[:1]
+    }
     # Tool definitions and a top-level system prompt reach the chat path.
     tools = [{"type": "function", "function": {"name": "add"}}]
     row = {"messages": msgs, "tools": tools, "system": "Be brief.", "id": 7}
@@ -203,6 +209,7 @@ def test_to_chat_handles_all_row_shapes():
         "messages": [{"role": "assistant", "content": "def f(): pass"}]
     }
     assert blend_module._to_chat({"text": ""}, "text") is None
+    assert blend_module._to_chat({"text": ["x"]}, "text") is None
     # Markers that parse to no turns: dropped, never trained as assistant text.
     assert blend_module._to_chat({"text": "<extra_id_0>\nraw body\n"}, "text") is None
     # A role without a mapping would cut its turn out of the middle: the whole row is dropped.
@@ -223,18 +230,36 @@ def test_to_chat_handles_all_row_shapes():
         assert blend_module._to_chat({"text": text}, "text") is None, text
 
 
-def test_take_chat_rows_skips_non_text_rows_and_fails_without_enough(tmp_path: Path, monkeypatch):
+def test_take_chat_rows_skips_non_text_rows_and_fails_without_enough(
+    tmp_path: Path, monkeypatch, capsys
+):
     source = _source("a")
     # Media is rejected inside message content and as a top-level key the conversion drops.
     rows = [_chat(0), _image_chat(1), {**_chat(9), "images": ["a.png"]}, _chat(2), _chat(3)]
     monkeypatch.setattr(blend_module, "_iter_rows", lambda *a: iter(rows))
-    got = blend_module._take_chat_rows(source, tmp_path, 3, False, 0, "native")
+    got = blend_module._take_chat_rows(source, tmp_path, 3, False, 0, "native", "assistant")
     assert [c["messages"][0]["content"] for c in got] == ["q0", "q2", "q3"]
 
     images = [_image_chat(i) for i in range(200)]
     monkeypatch.setattr(blend_module, "_iter_rows", lambda *a: iter(images))
     with pytest.raises(RuntimeError, match=r"only 0/2 usable rows \(gave up after 121 rejected"):
-        blend_module._take_chat_rows(source, tmp_path, 2, False, 0, "native")
+        blend_module._take_chat_rows(source, tmp_path, 2, False, 0, "native", "assistant")
+
+    # Unconvertible rows are skipped, but only the first few are warned about.
+    bad = [{"messages": ["hello"]} for _ in range(20)]
+    monkeypatch.setattr(blend_module, "_iter_rows", lambda *a: iter([*bad, _chat(0)]))
+    capsys.readouterr()
+    assert (
+        len(blend_module._take_chat_rows(source, tmp_path, 1, False, 0, "native", "assistant")) == 1
+    )
+    out = capsys.readouterr().out
+    assert out.count("cannot be converted") == 5
+    assert "1 rows (20 rejected, 20 unconvertible)" in out
+    # A config error is not a bad row: it fails before any row is skipped.
+    monkeypatch.setattr(blend_module, "_iter_rows", lambda *a: iter(bad))
+    no_field = {k: v for k, v in source.items() if k != "content_field"}
+    with pytest.raises(KeyError, match="content_field"):
+        blend_module._take_chat_rows(no_field, tmp_path, 1, False, 0, "native", "assistant")
 
 
 def test_chat_blend_splits_weighted_rows(tmp_path: Path, chat_blend, monkeypatch):
@@ -270,6 +295,19 @@ def test_chat_blend_reuses_and_rebuilds_cached_parts(tmp_path: Path, chat_blend)
     assert (tmp_path / "blend" / "train.jsonl").read_text(encoding="utf-8") == first
 
 
+def test_chat_blend_reuses_legacy_part_cache(tmp_path: Path, chat_blend):
+    write_config, calls = chat_blend
+    config_path = write_config(sources=[_source("a")])
+    parts = tmp_path / "blend" / "parts"
+    parts.mkdir(parents=True)
+    # Filename produced before revision and shuffle_buffer_size became optional cache inputs.
+    part = parts / "org--a_train_9b3cb5db67345cd3.jsonl"
+    blend_module._write_jsonl(part, [_chat(i) for i in range(100)])
+    assert blend_module.prepare_chat_data_blend(config_path) == {"train": 95, "validation": 5}
+    assert not calls
+    assert len(list(parts.glob("*.jsonl"))) == 1
+
+
 @pytest.mark.parametrize(
     ("first", "second"),
     [
@@ -281,8 +319,26 @@ def test_chat_blend_reuses_and_rebuilds_cached_parts(tmp_path: Path, chat_blend)
         ({}, {"shuffle": True}),
         ({"shuffle": True, "seed": 0}, {"shuffle": True, "seed": 1}),
         ({}, {"reasoning_content": "inline"}),
+        ({}, {"loss_mode": "full"}),
+        (
+            {"sources": [_source("a", revision="a" * 40)]},
+            {"sources": [_source("a", revision="b" * 40)]},
+        ),
+        (
+            {"sources": [_source("a", shuffle_buffer_size=64)]},
+            {"sources": [_source("a", shuffle_buffer_size=128)]},
+        ),
     ],
-    ids=["split", "files", "shuffle", "seed", "reasoning_content"],
+    ids=[
+        "split",
+        "files",
+        "shuffle",
+        "seed",
+        "reasoning_content",
+        "loss_mode",
+        "revision",
+        "buffer",
+    ],
 )
 def test_chat_blend_reselects_after_a_selection_change(chat_blend, first, second):
     write_config, calls = chat_blend
@@ -302,18 +358,29 @@ def test_chat_blend_reselects_after_a_selection_change(chat_blend, first, second
         ({"sources": [_source("a", weight=-1)]}, "nonnegative"),
         ({"sources": [_source("a", weight=0)]}, "not all zero"),
         ({"sources": [_source("a", weight=float("inf"))]}, "finite"),
-        ({"tokenizer": "x"}, "does not use"),
+        ({"tokenizer": "x"}, "both tokenizer and max_length"),
+        ({"max_length": 64}, "both tokenizer and max_length"),
+        ({"pack_max_tokens": 64}, "pack_max_tokens needs tokenizer and max_length"),
+        ({"tokenizer": "x", "max_length": 0}, "max_length must be a positive integer"),
+        ({"tokenizer": "x", "max_length": 64, "loss_mode": "last"}, "loss_mode must be"),
         ({"target_tokens": 1000}, "does not use"),
         ({"reasoning_content": "drop"}, "reasoning_content must be one of"),
         # A row with both columns must not silently be read from ``text``.
         ({"sources": [_source("a", content_field="conversations")]}, "messages or text"),
+        ({"group_split": True}, "full dataset revision"),
+        ({"group_split": True, "shuffle": "yes"}, "must be a boolean"),
+        (
+            {"group_split": True, "sources": [_source("a", revision="a" * 40)] * 2},
+            "Duplicate source",
+        ),
     ],
 )
-def test_chat_blend_rejects_invalid_configs(chat_blend, overrides, match):
+def test_chat_blend_rejects_invalid_configs(tmp_path: Path, chat_blend, overrides, match):
     write_config, calls = chat_blend
     with pytest.raises(ValueError, match=match):
         blend_module.prepare_chat_data_blend(write_config(**overrides))
     assert not calls
+    assert not (tmp_path / "blend").exists()
 
 
 @pytest.mark.parametrize(
@@ -354,13 +421,19 @@ def test_write_jsonl_is_atomic(tmp_path: Path):
     assert not path.exists()
 
 
-def test_chat_blend_reads_files_sources(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_chat_blend_reads_files_sources(tmp_path: Path, monkeypatch, grouped):
     plain, packed = tmp_path / "a.jsonl", tmp_path / "b.jsonl.gz"
-    lines = [json.dumps(_chat(i)) for i in range(20)]
-    # A malformed record is skipped with a warning, as in the tokenizing reader.
-    plain.write_text("\n".join([*lines[:10], '{"messages": [', *lines[10:]]) + "\n", "utf-8")
+    lines = [
+        json.dumps({**_chat(i), "chat_template_kwargs": {"enable_thinking": i % 2 == 0}})
+        for i in range(40)
+    ]
+    # Malformed records, unparseable or unconvertible, are skipped with a warning as in the
+    # tokenizing reader.
+    bad = ['{"messages": [', '{"messages": ["hello"]}']
+    plain.write_text("\n".join([*lines[:10], *bad, *lines[10:20]]) + "\n", "utf-8")
     with gzip.open(packed, "wt", encoding="utf-8") as f:
-        f.writelines(json.dumps(_chat(i)) + "\n" for i in range(20, 40))
+        f.writelines(line + "\n" for line in lines[20:])
     paths = {"data/a.jsonl": str(plain), "data/b.jsonl.gz": str(packed)}
     monkeypatch.setattr(
         huggingface_hub, "hf_hub_download", lambda repo_id, filename, **kwargs: paths[filename]
@@ -370,12 +443,323 @@ def test_chat_blend_reads_files_sources(tmp_path: Path, monkeypatch):
         "output_dir": str(tmp_path / "blend"),
         "output_format": "chat_jsonl",
         "target_samples": 40,
-        "sources": [_source("a", split=None, files=list(paths))],
+        "sources": [
+            _source("a", split=None, files=list(paths), revision="a" * 40 if grouped else None)
+        ],
     }
+    if grouped:
+        config.update(
+            group_split=True, shuffle_buffer_size=8, validation_samples=2, target_samples=20
+        )
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    assert blend_module.prepare_chat_data_blend(config_path) == {"validation": 2, "train": 38}
+    assert blend_module.prepare_chat_data_blend(config_path) == {
+        "validation": 2,
+        "train": 18 if grouped else 38,
+    }
     out = tmp_path / "blend"
     rows = _read_jsonl(out / "train.jsonl") + _read_jsonl(out / "validation.jsonl")
-    assert sorted(r["messages"][0]["content"] for r in rows) == sorted(f"q{i}" for i in range(40))
-    # The part is named after its first file.
-    assert len(list((out / "parts").glob("org--a_a_*.jsonl"))) == 1
+    if grouped:
+        assert not (out / "parts").exists()
+        assert all(
+            r["chat_template_kwargs"]
+            == {"enable_thinking": int(r["messages"][0]["content"][1:]) % 2 == 0}
+            for r in rows
+        )
+        assert len({r["messages"][0]["content"] for r in rows}) == 20
+        assert max(int(r["messages"][0]["content"][1:]) for r in rows) >= 20
+    else:
+        assert all("chat_template_kwargs" not in r for r in rows)
+        assert sorted(r["messages"][0]["content"] for r in rows) == sorted(
+            f"q{i}" for i in range(40)
+        )
+        # The part is named after its first file.
+        assert len(list((out / "parts").glob("org--a_a_*.jsonl"))) == 1
+
+
+def test_chat_blend_drops_untrainable_rows_and_pairs_the_rest(
+    tiny_tokenizer_path: str, tmp_path: Path, chat_blend, monkeypatch
+):
+    def iter_rows(source, output_dir, shuffle, seed):
+        # Prompts of 0..99 words; past max_length the truncation leaves no assistant token.
+        yield from (
+            {
+                "messages": [
+                    {"role": "user", "content": "w " * i},
+                    {"role": "assistant", "content": "a"},
+                ]
+            }
+            for i in range(100)
+        )
+
+    monkeypatch.setattr(blend_module, "_iter_rows", iter_rows)
+    write_config, _ = chat_blend
+    config = {"tokenizer": tiny_tokenizer_path, "max_length": 64, "num_workers": 1}
+    sizes = blend_module.prepare_chat_data_blend(write_config(**config))
+    out = tmp_path / "blend"
+    blend_module._init_sft_tokenizer(tiny_tokenizer_path, 64, "assistant")
+    rows = _read_jsonl(out / "train.jsonl") + _read_jsonl(out / "validation.jsonl")
+    assert 40 < len(rows) < 100  # the 50 + 50 selected rows, minus the long prompts
+    assert all(blend_module._sft_length(row) for row in rows)
+    # A setup error would drop every row, so it is raised instead.
+    monkeypatch.setitem(blend_module._SFT_TOKENIZER, "loss_mode", "unknown")
+    with pytest.raises(ValueError, match="loss_mode"):
+        blend_module._sft_length(rows[0])
+
+    # A cap of 2 * max_length fits any two rows, so only an odd row per split is left out.
+    paired = blend_module.prepare_chat_data_blend(write_config(**config, pack_max_tokens=128))
+    assert paired == {split: n - n % 2 for split, n in sizes.items()}
+
+
+def test_pair_rows_pairs_long_with_short_under_the_cap():
+    lengths = {"a": 10, "b": 60, "c": 30, "d": 50, "e": 95, "f": 20}
+    rows = blend_module._pair_rows(list(lengths), list(lengths.values()), cap=80, seed=0)
+    # e fits with no row and c is left without a partner; rows (2k, 2k + 1) are a pack.
+    assert {frozenset(rows[k : k + 2]) for k in range(0, len(rows), 2)} == {
+        frozenset("ab"),
+        frozenset("df"),
+    }
+
+
+def test_grouped_blend_refills_filters_and_isolates_questions(tmp_path: Path, monkeypatch):
+    """Different answers survive, exact duplicates refill, and whole questions stay held out."""
+    # Interrupted package installs can leave dist-info directories without Name metadata.
+    (tmp_path / "unnamed.dist-info").mkdir()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    a = [_chat(i) for i in range(70)]
+    a[1]["messages"][-1]["reasoning_content"] = "Different reasoning"
+    a[2]["messages"][-1]["content"] = "<think>reason</think>answer"
+    a.insert(
+        2, {"messages": [a[1]["messages"][0], {"role": "assistant", "content": "another answer"}]}
+    )
+    a[:0] = [
+        a[0],
+        _image_chat(99),
+        {"messages": [{"role": "assistant", "content": '<img src="a.png">'}]},
+    ]
+    a[:0] = [
+        42,
+        {"messages": 1},
+        {**_chat(98), "images": b"image bytes"},
+        {"messages": [{"role": "assistant", "content": "<think>unfinished"}]},
+        {"messages": [{"role": "assistant", "content": "</think>answer<think>"}]},
+    ]
+    sources = [_source("a", revision="a" * 40), _source("b", revision="b" * 40)]
+    b = [_chat(0)] + [_chat(i) for i in range(200, 270)]
+    monkeypatch.setattr(
+        blend_module,
+        "_iter_rows",
+        lambda source, *args: iter(a if source["hf_dataset"] == "org/a" else b),
+    )
+    config = {
+        "output_dir": str(tmp_path / "out"),
+        "output_format": "chat_jsonl",
+        "target_samples": 80,
+        "validation_samples": 8,
+        "group_split": True,
+        "shuffle": True,
+        "seed": 4,
+        "filter_image_references": True,
+        "filter_invalid_reasoning": True,
+        "sources": sources,
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    assert blend_module.prepare_chat_data_blend(path) == {"train": 72, "validation": 8}
+    out = tmp_path / "out"
+    first = {
+        name: (out / name).read_bytes()
+        for name in ["train.jsonl", "validation.jsonl", "manifest.jsonl"]
+    }
+    manifest = _read_jsonl(out / "manifest.jsonl")
+    groups = {
+        name: {m["group_id"] for m in manifest if m["split"] == name}
+        for name in ["train", "validation"]
+    }
+    assert groups["train"].isdisjoint(groups["validation"])
+    all_rows = _read_jsonl(out / "train.jsonl") + _read_jsonl(out / "validation.jsonl")
+    assert len({json.dumps(r, sort_keys=True) for r in all_rows}) == 80
+    assert any(r["messages"][-1]["content"] == "<think>reason</think>answer" for r in all_rows)
+    assert (
+        sum(r["messages"][-1].get("reasoning_content") == "Different reasoning" for r in all_rows)
+        == 1
+    )
+    report = json.loads((out / "report.json").read_text())
+    assert all(s["train"] + s["validation"] == s["target"] for s in report["sources"])
+    assert sum(s["counts"].get("exact_duplicate", 0) for s in report["sources"]) >= 1
+    assert sum(s["counts"].get("invalid_chat", 0) for s in report["sources"]) == 2
+    assert sum(s["counts"].get("unbalanced_reasoning", 0) for s in report["sources"]) == 2
+    # A fresh output and a warm cache must produce the same record order and provenance.
+    blend_module.prepare_chat_data_blend(path)
+    (out / "train.jsonl").write_text("corrupt\n")
+    blend_module.prepare_chat_data_blend(path)
+    assert (out / "train.jsonl").read_bytes() == first["train.jsonl"]
+    config["output_dir"] = str(tmp_path / "again")
+    config["sources"].reverse()
+    path.write_text(yaml.safe_dump(config))
+    blend_module.prepare_chat_data_blend(path)
+    assert first == {name: (tmp_path / "again" / name).read_bytes() for name in first}
+
+
+def test_grouped_blend_reports_exhaustion_but_does_not_swallow_reader_failure(
+    tmp_path: Path, monkeypatch
+):
+    sources = [_source("a", revision="a" * 40)]
+    monkeypatch.setattr(
+        blend_module, "_iter_rows", lambda *args: iter([_chat(i) for i in range(6)])
+    )
+    config = {
+        "output_dir": str(tmp_path / "out"),
+        "output_format": "chat_jsonl",
+        "target_samples": 20,
+        "validation_samples": 2,
+        "group_split": True,
+        "sources": sources,
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    assert blend_module.prepare_chat_data_blend(path) == {"train": 4, "validation": 2}
+    report = json.loads((tmp_path / "out/report.json").read_text())
+    assert report["sources"][0]["shortfall"] == 14
+
+    def broken(*args):
+        yield _chat(0)
+        raise OSError("network interrupted")
+
+    monkeypatch.setattr(blend_module, "_iter_rows", broken)
+    config["seed"] = 91
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(OSError, match="network interrupted"):
+        blend_module.prepare_chat_data_blend(path)
+
+
+@pytest.mark.parametrize("prompt_mode", ["populated", "mixed", "unconfigured"])
+def test_grouped_blend_isolates_populated_problem_identities(
+    tmp_path: Path, monkeypatch, prompt_mode
+):
+    chat_blend_module._questions.cache_clear()
+    question_path = tmp_path / "questions.jsonl"
+    blend_module._write_jsonl(question_path, [{"question": "Add two integers."}])
+
+    def load_questions(*args, **kwargs):
+        return load_dataset("json", data_files=str(question_path), split="train", streaming=True)
+
+    monkeypatch.setattr(chat_blend_module, "load_dataset", load_questions)
+    rows = {
+        language: {
+            "dataset": "apps",
+            "split": "train",
+            "index": "0" if language == "python" else 0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "-"
+                    if language == "python" and prompt_mode == "mixed"
+                    else f"Add two integers in {language}.",
+                },
+                {"role": "assistant", "content": f"{language} solution"},
+            ],
+        }
+        for language in ("python", "cpp")
+    }
+    monkeypatch.setattr(
+        blend_module,
+        "_iter_rows",
+        lambda source, *args: iter([rows[source["split"]]]),
+    )
+    config = {
+        "output_dir": str(tmp_path / "out"),
+        "output_format": "chat_jsonl",
+        "target_samples": 2,
+        "validation_samples": 1,
+        "group_split": True,
+        "sources": [
+            _source("cp", split=language, revision="a" * 40) for language in ("python", "cpp")
+        ],
+    }
+    if prompt_mode != "unconfigured":
+        config["question_sources"] = {"apps": {"hf_dataset": "org/questions", "revision": "c" * 40}}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    # Holding out either language also holds out the other representation of the same problem.
+    assert blend_module.prepare_chat_data_blend(path) == {"train": 0, "validation": 1}
+    assert not _read_jsonl(tmp_path / "out/train.jsonl")
+    assert len(_read_jsonl(tmp_path / "out/validation.jsonl")) == 1
+    chat_blend_module._questions.cache_clear()
+
+
+@pytest.mark.parametrize("kind", ["apps", "taco", "code_contests", "open-r1/codeforces"])
+def test_grouped_blend_restores_pinned_questions(tmp_path: Path, monkeypatch, kind):
+    # Only the remote reader is replaced; exercise restoration, alias grouping and selection.
+    chat_blend_module._questions.cache_clear()
+    questions = [
+        {
+            "question": f"Solve problem {i}.",
+            "description": f"Solve problem {i}.",
+            "input_format": "Read an integer.",
+            "output_format": "Print the result.",
+            "note": "Example explanation.",
+            "examples": [{"input": str(i), "output": str(i + 1)}],
+            "unused_solutions": ["large unused solution"],
+        }
+        for i in range(30)
+    ]
+    question_path = tmp_path / ("questions.jsonl" if kind == "apps" else "questions.parquet")
+    if kind == "apps":
+        blend_module._write_jsonl(question_path, questions)
+    else:
+        Dataset.from_list(questions).to_parquet(question_path)
+    loaded_columns = []
+
+    def load_questions(*args, **kwargs):
+        kwargs.pop("revision", None)
+        kwargs.update(data_files=str(question_path), split="train")
+        dataset = load_dataset("json" if kind == "apps" else "parquet", **kwargs)
+        loaded_columns.append(set(dataset.column_names))
+        return dataset
+
+    monkeypatch.setattr(chat_blend_module, "load_dataset", load_questions)
+    raw = [
+        {
+            "dataset": kind,
+            "split": "train",
+            "index": i,
+            "messages": [
+                {"role": "user", "content": "-"},
+                {"role": "assistant", "content": str(i), "reasoning_content": "reason"},
+            ],
+        }
+        for i in range(30)
+    ]
+    monkeypatch.setattr(blend_module, "_iter_rows", lambda *args: iter(raw))
+    config = {
+        "output_dir": str(tmp_path / "out"),
+        "output_format": "chat_jsonl",
+        "target_samples": 20,
+        "validation_samples": 2,
+        "group_split": True,
+        "question_sources": {kind: {"hf_dataset": "org/questions", "revision": "c" * 40}},
+        "sources": [_source("cp", split="competitive_coding_python_part00", revision="a" * 40)],
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    blend_module.prepare_chat_data_blend(path)
+    records = _read_jsonl(tmp_path / "out/train.jsonl") + _read_jsonl(
+        tmp_path / "out/validation.jsonl"
+    )
+    if kind in ("code_contests", "open-r1/codeforces"):
+        expected_columns = {"description"}
+        if kind == "open-r1/codeforces":
+            expected_columns.update(("input_format", "output_format", "note", "examples"))
+        assert loaded_columns == [expected_columns]
+    for row in records:
+        a = row["messages"][-1]
+        expected = f"Solve problem {a['content']}."
+        if kind == "open-r1/codeforces":
+            expected += (
+                "\n\ninput_format\n\nRead an integer.\n\noutput_format\n\nPrint the result."
+                "\n\nnote\n\nExample explanation."
+                f"\n\nInput\n\n{a['content']}\n\nOutput\n\n{int(a['content']) + 1}"
+            )
+        assert row["messages"][0]["content"].endswith(expected)
+        assert a["reasoning_content"] == "reason"
+    chat_blend_module._questions.cache_clear()
