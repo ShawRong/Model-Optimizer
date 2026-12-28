@@ -39,9 +39,9 @@ from . import (  # noqa: E402
 )
 # isort: on
 
-if _Version(_torch_version) < _Version("2.9"):
+if _Version(_torch_version) < _Version("2.11"):
     _warnings.warn(
-        "nvidia-modelopt will drop torch<2.9 support in a future release.", DeprecationWarning
+        "nvidia-modelopt will drop torch<2.11 support in a future release.", DeprecationWarning
     )
 
 
@@ -50,7 +50,7 @@ try:
 
     if _Version(_transformers_version) < _Version("5.5") or _Version(
         _transformers_version
-    ) >= _Version("5.19"):
+    ) >= _Version("5.24"):
         _warnings.warn(
             f"transformers {_transformers_version} is not tested with current version of modelopt and may cause issues."
             " Please install recommended version with `pip install -U nvidia-modelopt[hf]` if working with HF models.",

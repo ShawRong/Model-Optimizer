@@ -35,15 +35,6 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
 from modelopt.torch.peft.lora.layer import LoRAModule
 from modelopt.torch.utils.plugins import megatron_prefill
 
-# TODO: re-enable once fixed upstream. On Blackwell (sm_120) with the nemo:26.08 TE/CUDA stack this
-# test's partially-frozen LoRA backward raises a CUDA "illegal memory access", which poisons the
-# process CUDA context and cascades into every test after it. Deterministic across CI runs; passes on
-# sm_89 with the same container and on nemo:26.06.
-skip_on_blackwell = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 12,
-    reason="CUDA illegal memory access on Blackwell (nemo:26.08 TE/CUDA stack)",
-)
-
 NVFP4_DEFAULT_CONFIG = {
     "quant_cfg": [
         {"quantizer_name": "*", "enable": False},
@@ -605,7 +596,6 @@ def _test_adapter_gradient_flow_freeze_lora_with_api(lora_config, tmp_path, rank
         LARGE_LORA_CFG_RANDOM_INIT_TEST,
     ],
 )
-@skip_on_blackwell
 def test_adapter_gradient_flow_freeze_lora_with_api(dist_workers, lora_config, tmp_path):
     dist_workers.run(
         partial(_test_adapter_gradient_flow_freeze_lora_with_api, lora_config, str(tmp_path))
@@ -659,7 +649,7 @@ def test_quantize_then_lora(dist_workers, lora_config, tmp_path):
     dist_workers.run(partial(_test_quantize_then_lora, lora_config, str(tmp_path)))
 
 
-def _test_lora_then_quantize(lora_config, tmp_path, rank, size):
+def _test_lora_then_quantize(lora_config, quant_config, tmp_path, rank, size):
     hidden_size = 512
     initialize_for_megatron(tensor_model_parallel_size=size, pipeline_model_parallel_size=1)
     model = _gpt_model_provider(tp_size=size, hidden_size=hidden_size)
@@ -671,7 +661,7 @@ def _test_lora_then_quantize(lora_config, tmp_path, rank, size):
     def forward_func(mod):
         _ = megatron_prefill(model, prompt_tokens)
 
-    mtq.quantize(model, NVFP4_DEFAULT_CONFIG, forward_func)
+    mtq.quantize(model, quant_config, forward_func)
     quantized_output = megatron_prefill(model, prompt_tokens)
     # Bypass the output layer
     for name, module in model.named_modules():
@@ -712,8 +702,10 @@ def _test_lora_then_quantize(lora_config, tmp_path, rank, size):
         LARGE_LORA_CFG_RANDOM_INIT_TEST,  # Use random init so gradients flow to both lora_a and lora_b
     ],
 )
-def test_lora_then_quantize(dist_workers, lora_config, tmp_path):
-    dist_workers.run(partial(_test_lora_then_quantize, lora_config, str(tmp_path)))
+# SmoothQuant re-calibrates each adapter linear alone, whose quantizer state its LoRA parent holds.
+@pytest.mark.parametrize("quant_config", [NVFP4_DEFAULT_CONFIG, mtq.INT8_SMOOTHQUANT_CFG])
+def test_lora_then_quantize(dist_workers, lora_config, quant_config, tmp_path):
+    dist_workers.run(partial(_test_lora_then_quantize, lora_config, quant_config, str(tmp_path)))
 
 
 def _test_mcore_quantize_then_lora_save_restore(lora_config, tmp_path, rank, size):

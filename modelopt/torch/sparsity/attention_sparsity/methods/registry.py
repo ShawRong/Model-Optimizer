@@ -26,6 +26,9 @@ import torch
 class SparseAttentionMethod(ABC):
     """Base class for sparse attention methods."""
 
+    # True for methods that replace ``F.scaled_dot_product_attention`` via ``forward_attention``.
+    patches_sdpa: bool = False
+
     def __init__(self):
         """Initialize base sparse attention method."""
         # Flag to indicate calibration mode (set by calibrator)
@@ -66,6 +69,12 @@ class SparseAttentionMethod(ABC):
             Tuple of (attention_output, stats_dict).
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement forward_attention.")
+
+    def sdpa_fallback_reason(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **sdpa_kwargs
+    ) -> str | None:
+        """Why this SDPA call must stay dense, or ``None`` if ``forward_attention`` replaces it."""
+        return "method does not replace SDPA"
 
     def calculate_sparsity(
         self,
@@ -216,7 +225,8 @@ def get_sparse_method(name: str, version: str | None = None) -> type[SparseAtten
     method_versions = _SPARSE_ATTENTION_METHODS[name]
 
     if not version:
-        version = sorted(method_versions.keys(), key=_version_key)[-1]
+        # reversed: on equal numeric keys (e.g. v01 / v1) the last registered version wins.
+        version = max(reversed(method_versions), key=_version_key)
 
     if version not in method_versions:
         available_versions = list(method_versions.keys())

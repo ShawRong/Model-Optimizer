@@ -18,8 +18,11 @@
 import copy
 import itertools
 import warnings
+import weakref
 from collections import namedtuple
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -27,8 +30,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
+import modelopt.torch.utils.distributed as dist
 from modelopt.torch.quantization.config import QuantizerCfgEntry
 from modelopt.torch.utils import get_unwrapped_name, print_rank_0
 from modelopt.torch.utils.network import temporarily_remove_accelerate_hook
@@ -213,6 +217,24 @@ def reduce_sum(input, axis=None, keepdims=True):
     return output
 
 
+def _weight_quantizer_container(module, weight_name):
+    """Resolve singular, grouped, plural and legacy first-projection layouts once."""
+    from ..nn import GroupedQuantizer, SequentialQuantizer, TensorQuantizer
+
+    singular = quantizer_attr_names(weight_name).weight_quantizer
+    container = getattr(module, singular, None)
+    if isinstance(container, TensorQuantizer | SequentialQuantizer | GroupedQuantizer):
+        return container
+    container = getattr(module, singular + "s", None)
+    if isinstance(container, nn.ModuleList):
+        return container
+    if weight_name == getattr(module, "_first_proj_attr", None) and weight_name != "gate_up_proj":
+        container = getattr(module, "gate_up_proj_weight_quantizers", None)
+        if isinstance(container, nn.ModuleList):
+            return container
+    return None
+
+
 def representative_weight_quantizer(module: nn.Module, weight_name: str = "weight"):
     """Return the representative weight quantizer for ``weight_name`` on ``module``.
 
@@ -229,18 +251,71 @@ def representative_weight_quantizer(module: nn.Module, weight_name: str = "weigh
     """
     from ..nn import GroupedQuantizer, SequentialQuantizer, TensorQuantizer
 
-    singular = quantizer_attr_names(weight_name).weight_quantizer
-    q = getattr(module, singular, None)
-    if isinstance(q, TensorQuantizer | SequentialQuantizer):
-        return q
-    if isinstance(q, GroupedQuantizer) and len(q) > 0:
-        return q[0]
-
-    plural = getattr(module, singular + "s", None)
-    if isinstance(plural, nn.ModuleList) and len(plural) > 0:
-        first = plural[0]
+    container = _weight_quantizer_container(module, weight_name)
+    if isinstance(container, TensorQuantizer | SequentialQuantizer):
+        return container
+    if isinstance(container, GroupedQuantizer | nn.ModuleList) and len(container):
+        first = container[0]
         if isinstance(first, TensorQuantizer | SequentialQuantizer):
             return first
+    return None
+
+
+def _weight_quantizer_owners(module, selected):
+    """Map selected quantizers to the physical parameters of the layouts below.
+
+    Grouped per-expert quantizers are not selectable: IQ repair planning refuses them.
+    """
+    owners = {}
+    for name in weight_attr_names(module):
+        quantizers = _weight_quantizer_container(module, name)
+        if quantizers is None:
+            continue
+        matches = selected.intersection(id(q) for q in quantizers.modules())
+        if matches:
+            if module._parameters.get(name) is None:
+                raise ValueError(
+                    f"Selected quantizer on {type(module).__name__}.{name} "
+                    "has no registered physical parameter"
+                )
+            owners.update(dict.fromkeys(matches, name))
+    if owners.keys() != selected:
+        raise ValueError("Selected quantizers have unsupported physical weight ownership")
+    return owners
+
+
+def _storage_byte_span(tensor: torch.Tensor):
+    """``(device, first byte, end byte)`` of the absolute storage ``tensor`` spans, or None.
+
+    Absolute addresses also detect overlap between tensors whose storages are distinct objects over
+    the same memory, such as two ``torch.from_numpy`` slices of one array. Layouts without
+    inspectable storage raise ``NotImplementedError``.
+    """
+    if tensor.is_meta or tensor.numel() == 0:
+        return None
+    start = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * tensor.element_size()
+    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return tensor.device, start, start + (last + 1) * tensor.element_size()
+
+
+def _storage_overlap(storage_ranges):
+    """A written interval in ``storage_ranges`` that overlaps another interval, or None.
+
+    ``storage_ranges`` maps each device to ``(first byte, end byte, write, ...)`` intervals, as
+    ``_storage_byte_span`` reports them. Unwritten intervals may overlap each other. Sorting each
+    device's intervals once and sweeping them keeps the check O(n log n) in the interval count.
+    """
+    for intervals in storage_ranges.values():
+        end, written = -1, None
+        for interval in sorted(intervals, key=lambda interval: interval[:2]):
+            start, stop, write = interval[:3]
+            if written is not None and start < written[1]:
+                return written
+            if write and start < end:
+                return interval
+            end = max(end, stop)
+            if write and (written is None or stop > written[1]):
+                written = interval
     return None
 
 
@@ -274,14 +349,6 @@ def weight_attr_names(module: nn.Module) -> "Generator[str, None, None]":
         if not isinstance(weight, nn.Parameter):
             continue
         if representative_weight_quantizer(module, name) is not None:
-            yield name
-        elif (
-            name == getattr(module, "_first_proj_attr", None)
-            and name != "gate_up_proj"
-            and isinstance(getattr(module, "gate_up_proj_weight_quantizers", None), nn.ModuleList)
-        ):
-            # Backward compatibility for older non-gated fused-experts wrappers that
-            # kept first-projection quantizers under the gate_up_proj sentinel name.
             yield name
 
 
@@ -394,9 +461,12 @@ def replace_function(package, name, new_func, og_func_cache_name=None):
     old_func = getattr(package, name)
     setattr(package, name, new_func)
     setattr(package, og_func_cache_name, old_func)
-    yield
-    setattr(package, name, old_func)
-    delattr(package, og_func_cache_name)
+    try:
+        yield
+    finally:
+        # Also when the body raises: a replacement left behind would stay patched process-wide.
+        setattr(package, name, old_func)
+        delattr(package, og_func_cache_name)
 
 
 @contextmanager
@@ -433,12 +503,7 @@ def is_pow2(n):
 
 def _get_fsdp2_mesh(module: nn.Module):
     """Get the mesh info of the model."""
-    try:
-        from torch.distributed._composable_state import _get_module_state
-    except ImportError:
-        return None
-
-    fsdp_state = _get_module_state(module)
+    fsdp_state = fully_shard.state(module)
     pg = fsdp_state._fsdp_param_group
     if pg is None:
         return None
@@ -505,15 +570,15 @@ def _get_enclosing_fsdp_module(
         return root_model
 
 
+def _parameter_owner(module: nn.Module, name: str) -> tuple[nn.Module, str]:
+    """The submodule of ``module`` that registers the parameter ``name``, and its name there."""
+    prefix, _, attr = name.rpartition(".")
+    return module.get_submodule(prefix), attr
+
+
 def _set_parameter(module: nn.Module, name: str, value: nn.Parameter):
     """Set a parameter on a module by dotted name (e.g. ``self_attn.q_proj.weight``)."""
-    parts = name.rsplit(".", 1)
-    if len(parts) == 2:
-        parent = module.get_submodule(parts[0])
-        attr = parts[1]
-    else:
-        parent = module
-        attr = name
+    parent, attr = _parameter_owner(module, name)
     parent._parameters[attr] = value
 
 
@@ -521,6 +586,18 @@ def _set_parameter(module: nn.Module, name: str, value: nn.Parameter):
 def _fsdp2_unshard_context(fsdp_module: FSDPModule):
     """Unshard an FSDP2 module without replacing individual DTensor parameters."""
     fsdp_param_group = fully_shard.state(fsdp_module)._fsdp_param_group
+    if (
+        _FSDP2_ACTIVE_PARAMS
+        and fsdp_param_group is not None
+        and not fsdp_param_group.is_unsharded
+        and any(
+            _fsdp2_owns(active, parameter)
+            for fsdp_parameter in fsdp_param_group.fsdp_params
+            for parameter in _fsdp2_state_params(fsdp_parameter)
+            for active in _FSDP2_ACTIVE_PARAMS
+        )
+    ):
+        raise ValueError("Native FSDP2 unshard cannot overlap an active rollback window")
     was_sharded = fsdp_param_group.is_sharded
     if was_sharded:
         fsdp_module.unshard()
@@ -532,22 +609,155 @@ def _fsdp2_unshard_context(fsdp_module: FSDPModule):
             fsdp_module.reshard()
 
 
+def _fsdp2_param_groups(module: nn.Module):
+    """The distinct FSDP2 param groups of the units in ``module``, its own included."""
+    return {
+        id(group): group  # ``fully_shard([a, b])`` gives several modules one group
+        for unit in module.modules()
+        if isinstance(unit, FSDPModule)
+        and (group := fully_shard.state(unit)._fsdp_param_group) is not None
+    }.values()
+
+
+def _fsdp2_persistent_parameters(module: nn.Module) -> dict[tuple[nn.Module, str], nn.Parameter]:
+    """Map logical registrations to persistent shards without retaining unsharded views."""
+    parameters = {}
+    for group in _fsdp2_param_groups(module):
+        for parameter in group.fsdp_params:
+            info = parameter._module_info
+            parameters[info.module, info.param_name] = parameter.sharded_param
+            for owner, name in zip(info.shared_modules, info.shared_param_names, strict=True):
+                parameters[owner, name] = parameter.sharded_param
+    return parameters
+
+
+# Per FSDP2 unit, the parameters _fsdp2_owned_params found: the weight-access window opens once per
+# quantized module, and a scan walks the unit's whole parameter group.
+_FSDP2_OWNED_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
+    weakref.WeakKeyDictionary()
+)
+_FSDP2_ACTIVE_PARAMS: list[dict[int, weakref.ref]] = []
+
+
+def _fsdp2_owned_params(fsdp_module: FSDPModule, refresh: bool = False) -> dict[int, weakref.ref]:
+    """The parameters FSDP2 manages in ``fsdp_module``'s unit and in the units inside it, by id.
+
+    FSDP2 registers a different parameter object in each shard state -- sharded, resharded after the
+    forward, unsharded -- so all of them count, whichever the unit is in. A DTensor parameter outside
+    them is not FSDP2's to gather, whatever its mesh is named: an expert-parallel weight
+    ``fully_shard`` was told to ignore, say. They are kept per unit; ``refresh`` scans again, for a
+    state's parameter FSDP2 has made since. Weak references, checked by :func:`_fsdp2_owns`, keep no
+    parameter alive and let an id a freed parameter left behind match nothing.
+    """
+    owned = None if refresh else _FSDP2_OWNED_PARAMS.get(fsdp_module)
+    if owned is None:
+        owned = {}
+        for group in _fsdp2_param_groups(fsdp_module):
+            for fsdp_param in group.fsdp_params:
+                for state_param in _fsdp2_state_params(fsdp_param):
+                    owned[id(state_param)] = weakref.ref(state_param)
+        _FSDP2_OWNED_PARAMS[fsdp_module] = owned
+    return owned
+
+
+def _fsdp2_state_params(fsdp_param) -> Iterator[nn.Parameter]:
+    """The parameter objects FSDP2 has registered for ``fsdp_param``, one per shard state."""
+    # The last two exist once their state is first entered.
+    for state_param in (
+        fsdp_param.sharded_param,
+        getattr(fsdp_param, "_sharded_post_forward_param", None),
+        getattr(fsdp_param, "_unsharded_param", None),
+    ):
+        if state_param is not None:
+            yield state_param
+
+
+def _group_ranks(group: dist.DistributedProcessGroup) -> list[int]:
+    """The ranks ``group`` spans, in its rank order; just this rank for a group not set."""
+    if not group.is_initialized():
+        return [dist.rank()]
+    return torch.distributed.get_process_group_ranks(group.group or torch.distributed.group.WORLD)
+
+
+def _fsdp2_sharded_alone(module: nn.Module) -> set[int]:
+    """The parameters of ``module``'s FSDP2 units that FSDP2 alone shards, by id.
+
+    Not those that were DTensors before ``fully_shard`` wrapped them, which tensor or expert
+    parallelism shards too.
+    """
+    return {
+        id(state_param)
+        for group in _fsdp2_param_groups(module)
+        for fsdp_param in group.fsdp_params
+        if not fsdp_param.is_dtensor
+        for state_param in _fsdp2_state_params(fsdp_param)
+    }
+
+
+def _expert_module_names(module: nn.Module) -> set[str]:
+    """Names, under ``module``, of the modules with an expert-parallel group of several ranks.
+
+    The routed experts an expert-parallel load shards and everything under them, by every name they
+    go by. The group must hold this rank, as the load's does: a group without it counts no ranks.
+    """
+    return {
+        name
+        for name, submodule in module.named_modules(remove_duplicate=False)
+        if (state := getattr(submodule, "_parallel_state", None)) is not None
+        and state.expert_model_parallel_group.world_size() > 1
+    }
+
+
+def _routed_expert_dtensors(module: nn.Module) -> dict[int, bool]:
+    """Each routed expert DTensor under ``module``, by id: whether it is laid out expert-parallel.
+
+    The expert-parallel load shards a routed expert's weights on their first dim, the experts', over
+    its module's expert-parallel group alone: the axis the all-to-all forward reads them along, each
+    rank holding a contiguous range of the experts. A tensor several experts modules hold is laid
+    out so only if it is for each of them. The verdict is for the parameter objects registered when
+    it runs, which FSDP2 swaps as it unshards and reshards a unit.
+    """
+    laid_out: dict[int, bool] = {}
+    for name in _expert_module_names(module):
+        experts = module.get_submodule(name)
+        ranks = _group_ranks(experts._parallel_state.expert_model_parallel_group)
+        for tensor in (*experts.parameters(), *experts.buffers()):
+            if isinstance(tensor, DTensor):
+                laid_out[id(tensor)] = laid_out.get(id(tensor), True) and (
+                    tensor.placements == (Shard(0),)
+                    and tensor.device_mesh.mesh.flatten().tolist() == ranks
+                )
+    return laid_out
+
+
+def _fsdp2_owns(owned: dict[int, weakref.ref], param: nn.Parameter) -> bool:
+    """Whether ``param`` itself, not just an object at its address, is among ``owned``."""
+    ref = owned.get(id(param))
+    return ref is not None and ref() is param
+
+
 @contextmanager
 def fsdp2_weight_access_and_writeback_context(
     module: nn.Module,
     root_model: nn.Module,
     writeback: bool = True,
     names: "ModuleNames | None" = None,
+    *,
+    rollback: bool = False,
 ):
-    """Context manager for FSDP2 weight access and writeback.
+    """Gather FSDP2-owned parameters; ignored/expert DTensors stay sharded.
 
-    Gathers sharded DTensor parameters across FSDP/HSDP shards so they can be
-    read or modified. Works for both leaf modules (single ``weight``) and
-    composite modules like decoder layers (all ``named_parameters``).
-
-    If TP is implemented with DTensor, the weight will be a local tensor of the
-    TP DTensor under this context.
+    Writable gathered TP weights are local tensors; ``writeback=False`` uses native unshard/reshard.
+    Writable ``rollback=True`` isolates aliases and coordinates recoverable errors between
+    collectives. Unrecoverable setup/backend failures require job termination; callers restore
+    already-published values. Calls must be serialized in matching rank order.
+    Default writable semantics are unchanged.
     """
+    if rollback and writeback:
+        with _fsdp2_rollback_weight_access_context(module, root_model, names):
+            yield
+        return
+
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
@@ -561,8 +771,19 @@ def fsdp2_weight_access_and_writeback_context(
 
     # Collect all DTensor parameters, replacing them with local replicated copies.
     originals: dict[str, tuple] = {}
+    owned = _fsdp2_owned_params(fsdp_module)
+    refreshed = False
     for name, param in module.named_parameters():
         if not isinstance(param, torch.distributed.tensor.DTensor):
+            continue
+        if not _fsdp2_owns(owned, param) and not refreshed:
+            # Once per window: nothing here changes a unit's state, and a DTensor FSDP2 does not own
+            # (every expert-parallel weight) misses each time.
+            owned, refreshed = _fsdp2_owned_params(fsdp_module, refresh=True), True
+        if not _fsdp2_owns(owned, param):
+            # Not FSDP's shard: a DTensor FSDP2 does not manage, such as an expert-parallel weight
+            # that fully_shard was told to ignore. Gathering it would hand every rank every expert,
+            # which its module indexes by local expert.
             continue
         original_placements = param.placements
         original_device_mesh = param.device_mesh
@@ -615,38 +836,275 @@ def fsdp2_weight_access_and_writeback_context(
 
 
 @contextmanager
-def enable_weight_access_and_writeback(
-    module, root_model, names: "ModuleNames | None" = None, writeback: bool = True
-):
-    """Enable weight access and writeback for a module.
+def _fsdp2_rollback_weight_access_context(module, root_model, names):
+    assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
+    fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
+    assert fsdp_module is not None, "Module is not wrapped by FSDP"
+    groups = tuple(_fsdp2_param_groups(fsdp_module))
+    group = fully_shard.state(fsdp_module)._fsdp_param_group
+    if group is None:
+        if not groups:
+            raise ValueError("FSDP2 rollback requires a parameter-owning group")
+        group = groups[0]
+    # Post-forward state and ignored-only selection must not change the status cohort.
+    fsdp_device_mesh = group.mesh_info.mesh
+    fsdp_dim = fsdp_device_mesh.ndim
+    # Collect all DTensor parameters, replacing them with local replicated copies.
+    originals: dict[str, tuple] = {}
+    ready = propagating = False
+    error = None
 
-    Useful for modules with weight not intact such as Linear layer in FSDP wrapped model or
-    HF accelerate offloaded models (CPU or disk).
+    failure_flag = None
+
+    def synchronize_staging_error(local_error):
+        nonlocal failure_flag
+        if failure_flag is None:
+            failure_flag = torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
+        failure_flag.fill_(local_error is not None)
+        for dimension in range(fsdp_device_mesh.ndim):
+            torch.distributed.all_reduce(
+                failure_flag,
+                op=torch.distributed.ReduceOp.MAX,
+                group=fsdp_device_mesh.get_group(dimension),
+            )
+        if failure_flag.item() and local_error is None:
+            local_error = RuntimeError("FSDP2 weight-access failed on another rank")
+        if local_error is not None:
+            raise local_error
+
+    def record_error(exc):
+        nonlocal error
+        if error is None:
+            error = exc
+        elif exc is not error:
+            error.add_note(f"FSDP2 weight-access cleanup also failed: {exc!r}")
+
+    owned_params = []
+    gather_params = []
+    # Each owned parameter's registrations: the module that holds it and its name there, resolved
+    # once, so that it is restored to that module even if the body replaces the module.
+    parameter_owners = {}
+    preflight_error = None
+    try:
+        if _FSDP2_ACTIVE_PARAMS and any(
+            _fsdp2_owns(active, parameter)
+            for parameter in module.parameters()
+            for active in _FSDP2_ACTIVE_PARAMS
+        ):
+            raise ValueError("Writable FSDP2 rollback cannot overlap an active writable window")
+        # Recognize new registrations, including native full and post-forward views.
+        owned = _fsdp2_owned_params(fsdp_module, refresh=True)
+        selected_modules = set(module.modules())
+        for group in groups:
+            for parameter in group.fsdp_params:
+                info = parameter._module_info
+                registrations = [
+                    (info.module, info.param_name),
+                    *zip(info.shared_modules, info.shared_param_names, strict=True),
+                ]
+                if any(owner in selected_modules for owner, _ in registrations) and any(
+                    not _fsdp2_owns(owned, owner._parameters.get(name))
+                    for owner, name in registrations
+                ):
+                    raise ValueError(
+                        "FSDP2 rollback cannot overlap staged or replaced owned registrations"
+                    )
+        cached_groups = {
+            id(parameter): group
+            for group in groups
+            for fsdp_parameter in group.fsdp_params
+            for parameter in _fsdp2_state_params(fsdp_parameter)
+        }
+        parameter_groups = {}
+        for name, parameter in module.named_parameters(remove_duplicate=False):
+            if _fsdp2_owns(owned, parameter):
+                if id(parameter) not in parameter_owners:
+                    group = cached_groups[id(parameter)]
+                    owned_params.append((name, parameter))
+                    parameter_groups[id(parameter)] = group
+                    parameter_owners[id(parameter)] = []
+                parameter_owners[id(parameter)].append(_parameter_owner(module, name))
+        gather_params = [
+            (name, parameter)
+            for name, parameter in owned_params
+            if isinstance(parameter, torch.distributed.tensor.DTensor)
+        ]
+        state_groups = set(parameter_groups.values())
+        temporary = {
+            id(parameter.unsharded_param)
+            for group in state_groups
+            if group.is_unsharded
+            for parameter in group.fsdp_params
+        }
+        if temporary and any(id(parameter) in temporary for parameter in module.parameters()):
+            raise ValueError("Writable FSDP2 access requires reshard() before entering the window")
+        # A DTensor's trailing mesh dimensions may belong to HSDP rather than TP.
+        for _, parameter in owned_params:
+            mesh = parameter_groups[id(parameter)].mesh_info.mesh
+            if mesh.ndim != fsdp_dim or any(
+                torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
+                != torch.distributed.get_process_group_ranks(fsdp_device_mesh.get_group(dimension))
+                for dimension in range(fsdp_dim)
+            ):
+                raise ValueError(
+                    "Writable FSDP2 access requires the same sharding mesh; "
+                    "open separate windows for differently sharded nested units"
+                )
+            if isinstance(parameter, DTensor) and fsdp_dim != parameter.device_mesh.ndim:
+                assert (
+                    fsdp_device_mesh.mesh_dim_names
+                    == parameter.device_mesh.mesh_dim_names[:fsdp_dim]
+                ), "FSDP2 mesh should be a slice of DTensor's device mesh."
+    except BaseException as exc:
+        preflight_error = exc
+    # Coordinate temporary-view refusals on stable groups, including rank-asymmetric states.
+    synchronize_staging_error(preflight_error)
+
+    active = {id(parameter): weakref.ref(parameter) for _, parameter in owned_params}
+    if active:
+        _FSDP2_ACTIVE_PARAMS.append(active)
+    try:
+        for name, param in gather_params:
+            original_placements = param.placements
+            original_device_mesh = param.device_mesh
+            staging_error = None
+            try:
+                unsharded_dtensor = param.redistribute(
+                    placements=[Replicate()] * fsdp_dim + list(original_placements[fsdp_dim:]),
+                    device_mesh=original_device_mesh,
+                )
+                unsharded_tensor = unsharded_dtensor.to_local()
+                # Singleton/replicated gathers can alias the persistent shard: isolate body edits.
+                if (
+                    unsharded_tensor.untyped_storage().data_ptr()
+                    == param.to_local().untyped_storage().data_ptr()
+                ):
+                    unsharded_dtensor = unsharded_dtensor.clone()
+                    unsharded_tensor = unsharded_dtensor.to_local()
+                # CPU offload gathers on the host; mirror to the execution device for forward.
+                needs_gpu_copy = unsharded_tensor.device.type == "cpu" and torch.cuda.is_available()
+                gpu_tensor = (
+                    unsharded_tensor.to(torch.cuda.current_device())
+                    if needs_gpu_copy
+                    else unsharded_tensor
+                )
+                cpu_writeback_tensor = unsharded_tensor if needs_gpu_copy else None
+                originals[name] = (
+                    param,
+                    unsharded_dtensor,
+                    original_placements,
+                    original_device_mesh,
+                    cpu_writeback_tensor,
+                    gpu_tensor,
+                )
+                staged_param = nn.Parameter(gpu_tensor, requires_grad=param.requires_grad)
+                active[id(staged_param)] = weakref.ref(staged_param)
+                for owner, attr in parameter_owners[id(param)]:
+                    _set_parameter(owner, attr, staged_param)
+            except BaseException as exc:
+                staging_error = exc
+            synchronize_staging_error(staging_error)
+        ready = True
+        yield
+    except BaseException as exc:
+        error, propagating = exc, True
+        raise
+    finally:
+        if ready:
+            # Coordinate after publication too: the final local shard copy may fail on one rank.
+            for (
+                original_param,
+                unsharded_dtensor,
+                original_placements,
+                original_device_mesh,
+                cpu_writeback_tensor,
+                gpu_tensor,
+            ) in originals.values():
+                try:
+                    staging_error = error
+                    if staging_error is None and cpu_writeback_tensor is not None:
+                        try:
+                            cpu_writeback_tensor.data.copy_(
+                                gpu_tensor.data.to(cpu_writeback_tensor.device)
+                            )
+                        except BaseException as exc:
+                            staging_error = exc
+                    synchronize_staging_error(staging_error)
+                    # Repartitioning a replicated FSDP dimension is local; peers synchronize below.
+                    shard = unsharded_dtensor.redistribute(
+                        placements=original_placements, device_mesh=original_device_mesh
+                    ).to_local()
+                    original_param.to_local().data.copy_(shard)
+                except BaseException as exc:
+                    record_error(exc)
+                try:
+                    synchronize_staging_error(error)
+                except BaseException as exc:
+                    record_error(exc)
+                if error is not None:
+                    break
+        # Entry failures never publish partial temporaries. Every registration is restored
+        # independently of entry, body, and repartitioning failures, to the module that held it
+        # on entry, which FSDP2 tracks, even if the body replaced that module with another.
+        for original in originals.values():
+            for owner, attr in parameter_owners[id(original[0])]:
+                try:
+                    _set_parameter(owner, attr, original[0])
+                except BaseException as exc:
+                    record_error(exc)
+        try:
+            synchronize_staging_error(error)
+        except BaseException as exc:
+            record_error(exc)
+        if active:
+            _FSDP2_ACTIVE_PARAMS.pop()
+        originals.clear()
+        original = staged_param = unsharded_dtensor = unsharded_tensor = None
+        cpu_writeback_tensor = gpu_tensor = None
+        shard = None
+        if error is not None and not propagating:
+            raise error
+
+
+@contextmanager
+def enable_weight_access_and_writeback(
+    module,
+    root_model,
+    names: "ModuleNames | None" = None,
+    writeback: bool = True,
+    *,
+    rollback: bool = False,
+):
+    """Materialize FSDP2, HF TP or Accelerate weights and publish edits on exit.
+
+    ``rollback=True`` enables coordinated FSDP2 staging. Callers restore edited values from
+    their own backups; the context yields no undo callback. Other routes retain their native
+    behavior regardless of ``rollback``. Reuse ``names`` to avoid repeated whole-model scans.
+    FSDP2 access is limited to the enclosing unit and its managed descendants.
 
     Args:
-        module: The module to access weights for.
-        root_model: The root model containing the module.
-        names: Pre-built name maps from :func:`module_name_maps`. Without this, every call
-            rebuilds them, which is O(N^2) in total when called in a loop -- significant CPU
-            overhead on large models, particularly Sparse MoE architectures where each expert
-            is its own module.
-        writeback: Whether modified weights must be written back to the owning sharded/offload
-            representation when exiting the context.
+        module: Module whose weights the caller needs.
+        root_model: Logical model root used to find enclosing FSDP2 owners.
+        names: Optional reusable index built from ``root_model``; rebuild after topology changes.
+        writeback: Request the route's native writeback. Default FSDP2 also publishes on
+            body failure; Accelerate CPU aliases can retain edits even when False.
+            Callers needing value restoration must keep their own backups.
+        rollback: Enable coordinated FSDP2 staging; other routes retain native behavior.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
-        context = fsdp2_weight_access_and_writeback_context(module, root_model, writeback, names)
+        context = fsdp2_weight_access_and_writeback_context(
+            module, root_model, writeback, names, rollback=rollback
+        )
     elif is_quantized_parallel_linear(module) and hasattr(
         module, "enable_weight_access_and_writeback"
     ):
-        # HF transformers TP sharded linear layer
         context = module.enable_weight_access_and_writeback()
-    elif hasattr(module, "_hf_hook"):
+    elif has_accelerate_offload(module, include_suspended=True):
         from ..plugins.accelerate import weight_access_and_writeback_context
 
         context = weight_access_and_writeback_context(module, writeback)
     else:
         context = nullcontext()
-
     with context:
         yield
 
@@ -654,9 +1112,11 @@ def enable_weight_access_and_writeback(
 def requires_weight_materialization(module, root_model, names: "ModuleNames | None" = None) -> bool:
     """Whether ``module``'s own weights are currently unreadable and need a window.
 
-    Mirrors the dispatch in :func:`enable_weight_access_and_writeback`, so callers
-    deciding *whether* to open a window agree with what opening one would do. Two things
-    must hold: the module owns tensors that are not directly readable right now
+    Checks the module's own weight owners; the dispatcher also accepts composite modules
+    with offloaded descendants. Gated export callers visit descendants separately, so checking
+    descendants here would repeatedly materialize containers and their children.
+    Two things must hold: the module owns tensors that are
+    not directly readable right now
     (offloaded to meta, or a sharded ``DTensor``), and a context exists that can
     materialize them. Modules already materialized are excluded -- re-entering a window
     would re-run export handlers over already-packed weights.
@@ -675,21 +1135,49 @@ def requires_weight_materialization(module, root_model, names: "ModuleNames | No
     hook = getattr(module, "_hf_hook", None)
     if hook is None:
         return False
-    from ..plugins.accelerate import _get_offload_hook
-
-    return _get_offload_hook(hook) is not None
+    return _get_accelerate_offload_hook(hook) is not None
 
 
-def has_accelerate_offload(module: nn.Module) -> bool:
-    """Return True if any module in ``module`` has a CPU- or disk-offload accelerate hook."""
+@cache
+def _accelerate_hook_types():
+    # Keep Accelerate optional without repeating imports for every offloaded owner.
+    from accelerate.hooks import AlignDevicesHook, SequentialHook
+
+    return AlignDevicesHook, SequentialHook
+
+
+def _iter_accelerate_offload_hooks(hook, *, include_suspended=False):
+    if hook is None:
+        return
+    align_cls, sequential_cls = _accelerate_hook_types()
+
+    if (
+        isinstance(hook, align_cls)
+        and (hook.offload or (include_suspended and hasattr(hook, "original_devices")))
+        and hook.weights_map is not None
+    ):
+        yield hook
+    elif isinstance(hook, sequential_cls):
+        for h in hook.hooks:
+            yield from _iter_accelerate_offload_hooks(h, include_suspended=include_suspended)
+
+
+def _get_accelerate_offload_hook(hook, *, include_suspended=False):
+    return next(_iter_accelerate_offload_hooks(hook, include_suspended=include_suspended), None)
+
+
+def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False) -> bool:
+    """Detect offload owners, optionally including hooks suspended by an outer window."""
     try:
-        from ..plugins.accelerate import _get_offload_hook
+        return any(
+            _get_accelerate_offload_hook(
+                getattr(child, "_hf_hook", None), include_suspended=include_suspended
+            )
+            is not None
+            for child in module.modules()
+        )
     except ImportError:
         return False
-
-    return any(
-        _get_offload_hook(getattr(m, "_hf_hook", None)) is not None for m in module.modules()
-    )
 
 
 @contextmanager
@@ -836,12 +1324,7 @@ def _disable_fsdp_unshard_reshard(layer):
     if not isinstance(layer, FSDPModule):  # nothing was gathered for its FSDP submodules
         yield
         return
-    groups = {
-        id(group): group  # ``fully_shard([a, b])`` gives several modules one group
-        for module in layer.modules()
-        if isinstance(module, FSDPModule)
-        and (group := fully_shard.state(module)._fsdp_param_group) is not None
-    }.values()
+    groups = _fsdp2_param_groups(layer)
     # Contexts nest (``persistent_materialization(writeback=False)`` enters this twice), so restore
     # whatever instance attributes were there before instead of deleting them.
     saved = [
@@ -884,7 +1367,17 @@ def get_prefixed_param_names(parent_model, target_module, param_index=None):
     target_ids = {id(p) for p in target_module.parameters()}
     # Lowest position == first in named_parameters() order, matching a linear scan's result.
     match = min((param_index[pid] for pid in target_ids if pid in param_index), default=None)
-    return match[1].rsplit(".", 1)[0] if match is not None else None
+    # "" for a parameter the parent owns itself.
+    return match[1].rpartition(".")[0] if match is not None else None
+
+
+def _param_key(module_name: str | None, param_name: str) -> str:
+    """The full name of ``module_name``'s parameter ``param_name``; ``""`` names the root module.
+
+    A module the name map does not know (``None``) keeps the ``None.`` key no parameter has, so it is
+    skipped rather than taken for the root.
+    """
+    return param_name if module_name == "" else f"{module_name}.{param_name}"
 
 
 def create_fsdp_param_mapping(fsdp_param_list, model):
@@ -908,8 +1401,7 @@ def create_fsdp_param_mapping(fsdp_param_list, model):
         if module_name is not None:
             # Get the parameter name from _module_info and construct full param name
             param_name = param._module_info.param_name
-            full_param_name = f"{module_name}.{param_name}"
-            mapping[full_param_name] = param
+            mapping[_param_key(module_name, param_name)] = param
     return mapping
 
 
@@ -938,17 +1430,26 @@ def no_requires_grad():
 def enable_fake_quant(module):
     """Temporarily set the fake_quant attribute of a module to True.
 
-    This is used to prevent weight compression from being triggered during an unshard() call.
+    This is used to prevent weight compression from being triggered during an unshard() call. A
+    sequential weight quantizer (W4A8) holds the flag on each of its stages.
     """
-    original_fake_quant = []
-    for m in module.modules():
-        if hasattr(m, "weight_quantizer"):
-            original_fake_quant.append(m.weight_quantizer._fake_quant)
-            m.weight_quantizer._fake_quant = True
-    yield
-    for m in module.modules():
-        if hasattr(m, "weight_quantizer"):
-            m.weight_quantizer._fake_quant = original_fake_quant.pop(0)
+    from ..nn import TensorQuantizer  # local: ..nn imports this utils package at module scope
+
+    quantizers = [
+        q
+        for m in module.modules()
+        if hasattr(m, "weight_quantizer")
+        for q in m.weight_quantizer.modules()
+        if isinstance(q, TensorQuantizer)
+    ]
+    original_fake_quant = [q._fake_quant for q in quantizers]
+    for q in quantizers:
+        q._fake_quant = True
+    try:
+        yield
+    finally:
+        for q, fake_quant in zip(quantizers, original_fake_quant):
+            q._fake_quant = fake_quant
 
 
 @contextmanager
@@ -964,6 +1465,25 @@ def enable_quant(quantizer):
         yield
     finally:
         quantizer._if_quant = original_if_quant
+
+
+def apply_without_qdq(quantizer, inputs: torch.Tensor) -> torch.Tensor:
+    """Apply ``quantizer``'s pre-quant scale and rotation to ``inputs``, without quantizing them.
+
+    For rows a quantized module computes in high precision, so they keep the transforms (e.g.
+    an AWQ / SmoothQuant scale that the stored weight compensates for) of the quantized rows.
+    """
+    from ..nn import SequentialQuantizer  # local import: ..nn imports this module
+
+    members = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+    for member in members:
+        disabled = member._disabled
+        member._disabled = True
+        try:
+            inputs = member(inputs)
+        finally:
+            member._disabled = disabled
+    return inputs
 
 
 @contextmanager
@@ -996,12 +1516,17 @@ def fsdp2_aware_weight_update(
     Args:
         root_model (nn.Module): The root model of the FSDPModule.
         modules_to_update (list): The list of modules to update which should be a list of modules that are
-            direct children of the FSDPModule.
+            direct children of the FSDPModule. A list is read again when the context exits, so a caller
+            may append modules of the same FSDP unit to it inside the context, and their weights are
+            re-registered with FSDP2 too (the export's held weight windows rely on this).
         reshard (bool): Whether to reshard the FSDP root module after the weight update.
 
     Returns:
         None
     """
+    # Bound only once setup succeeds; the finally skips FSDP bookkeeping until then so an
+    # early error (e.g. an OOM from the unshard below) propagates and FSDP state stays intact.
+    fsdp_param_group = None
     try:
         if isinstance(root_model, FSDPModule):
             # Get FSDP root module, if none is returned, then the update is not made to a submodule of an FSDPModule
@@ -1023,8 +1548,9 @@ def fsdp2_aware_weight_update(
                     root_module.unshard()
 
             # Get FSDPParam list
-            fsdp_param_group = fully_shard.state(root_module)._fsdp_param_group
-            fsdp_param_mapping = create_fsdp_param_mapping(fsdp_param_group.fsdp_params, root_model)
+            param_group = fully_shard.state(root_module)._fsdp_param_group
+            fsdp_param_mapping = create_fsdp_param_mapping(param_group.fsdp_params, root_model)
+            fsdp_param_group = param_group
 
             # Assert that all the modules in the module list are present in this fsdp_param_group
             if len(modules_to_update) > 1:
@@ -1032,7 +1558,7 @@ def fsdp2_aware_weight_update(
                     module_name = _get_module_name(module, root_model, names)
                     # Check if any parameter from this module is in the mapping
                     module_params_in_mapping = any(
-                        f"{module_name}.{n}" in fsdp_param_mapping
+                        _param_key(module_name, n) in fsdp_param_mapping
                         for n, _ in module.named_parameters()
                     )
                     assert module_params_in_mapping, (
@@ -1044,12 +1570,11 @@ def fsdp2_aware_weight_update(
     finally:
         from modelopt.torch.quantization.qtensor.base_qtensor import QFSDPParam, QTensorWrapper
 
-        if isinstance(root_model, FSDPModule):
+        if fsdp_param_group is not None:
             # Update FSDPParam list
             for module in modules_to_update:
                 for param_name, param in module.named_parameters():
-                    name = _get_module_name(module, root_model, names)
-                    name = f"{name}.{param_name}"
+                    name = _param_key(_get_module_name(module, root_model, names), param_name)
                     if name not in fsdp_param_mapping:
                         continue
 

@@ -21,11 +21,13 @@ from functools import partial
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
-from _test_utils.torch.distributed.utils import synchronize_state_dict
-from torch.distributed._composable.fsdp.fully_shard import fully_shard
-from torch.distributed.fsdp import CPUOffloadPolicy
-from torch.distributed.tensor import DTensor
+from _test_utils.torch.distributed.utils import bounded_collectives, synchronize_state_dict
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from torch.utils.data import DataLoader
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.model_calib as model_calib
@@ -36,7 +38,13 @@ from modelopt.torch.quantization.utils import (
     persistent_materialization,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
-from modelopt.torch.utils.dataset_utils import _forward_loop
+from modelopt.torch.utils.dataset_utils import _forward_loop, get_max_batch_size
+from modelopt.torch.utils.distributed import (
+    DistributionPlan,
+    distributed_forward_loop,
+    set_distribution_plan,
+    shard_dataloader,
+)
 
 
 def _test_fsdp2_simple_linear(rank, size):
@@ -103,16 +111,20 @@ def _test_nested_fsdp2_backward(rank, size, quant_cfg):
     out_test = fsdp_model(inputs)
     out_test.sum().backward()
 
-    fully_shard(fsdp_model_quant_after[0])
-    fully_shard(fsdp_model_quant_after[1])
-    fsdp_model_quant_after = fully_shard(fsdp_model_quant_after)
-    fsdp_model_quant_after = mtq.quantize(fsdp_model_quant_after, quant_cfg, forward_loop)
-    optimizer_quant_after = torch.optim.SGD(fsdp_model_quant_after.parameters(), lr=0.1)
-    out_quant_after = fsdp_model_quant_after(inputs)
-    out_quant_after.sum().backward()
+    # AWQ calibration of a model sharded over several ranks is refused: there, quantize first only.
+    quant_after = size == 1 or "awq" not in str(quant_cfg.get("algorithm"))
+    if quant_after:
+        fully_shard(fsdp_model_quant_after[0])
+        fully_shard(fsdp_model_quant_after[1])
+        fsdp_model_quant_after = fully_shard(fsdp_model_quant_after)
+        fsdp_model_quant_after = mtq.quantize(fsdp_model_quant_after, quant_cfg, forward_loop)
+        optimizer_quant_after = torch.optim.SGD(fsdp_model_quant_after.parameters(), lr=0.1)
+        out_quant_after = fsdp_model_quant_after(inputs)
+        out_quant_after.sum().backward()
 
     assert torch.allclose(out_ref, out_test)
-    assert torch.allclose(out_ref, out_quant_after)
+    if quant_after:
+        assert torch.allclose(out_ref, out_quant_after)
 
     optimizer_ref.step()
     optimizer_ref.zero_grad()
@@ -120,14 +132,15 @@ def _test_nested_fsdp2_backward(rank, size, quant_cfg):
     optimizer_test.step()
     optimizer_test.zero_grad()
 
-    optimizer_quant_after.step()
-    optimizer_quant_after.zero_grad()
+    if quant_after:
+        optimizer_quant_after.step()
+        optimizer_quant_after.zero_grad()
 
     out_ref_1 = model(inputss)
     out_test_1 = fsdp_model(inputss)
-    out_quant_after_1 = fsdp_model_quant_after(inputss)
     assert torch.allclose(out_ref_1, out_test_1, rtol=1e-4)
-    assert torch.allclose(out_ref_1, out_quant_after_1, rtol=1e-4)
+    if quant_after:
+        assert torch.allclose(out_ref_1, fsdp_model_quant_after(inputss), rtol=1e-4)
 
 
 def test_fsdp_simple_linear(dist_workers):
@@ -358,6 +371,20 @@ def _test_writeback_root_unwrapped(rank, size):
     # Warmup forward to trigger FSDP2's lazy_init (mirrors layerwise calibration).
     model(inputs)
 
+    layer.unshard()
+    native_weight = layer[0].weight
+    try:
+        with (
+            pytest.raises(ValueError),
+            enable_weight_access_and_writeback(layer[0], model, rollback=True),
+        ):
+            pytest.fail("A writable window exposed a temporary native FSDP parameter")
+        assert layer[0].weight is native_weight
+        with enable_weight_access_and_writeback(layer[0], model, writeback=False):
+            assert layer[0].weight is native_weight
+    finally:
+        layer.reshard()
+
     # This is the exact call save()/full_restore() make. Before the fix it tripped the
     # ``assert isinstance(root_model, FSDPModule)`` because the root is unwrapped — that's
     # the regression we guard. The DTensor-shape checks are not portable across torch
@@ -370,6 +397,61 @@ def _test_writeback_root_unwrapped(rank, size):
     # Modification was written back into the shards.
     with enable_weight_access_and_writeback(layer[0], model):
         assert torch.allclose(layer[0].weight, ref_weight + 1.0)
+
+    if size % 2 == 0:
+        world_mesh = init_device_mesh("cuda", (size // 2, 2), mesh_dim_names=("dp", "tp"))
+        tp_layer = nn.Linear(dim, dim).cuda(rank)
+        synchronize_state_dict(tp_layer)
+        for name, parameter in list(tp_layer.named_parameters()):
+            tp_layer.register_parameter(
+                name,
+                nn.Parameter(distribute_tensor(parameter.detach(), world_mesh["tp"], [Shard(0)])),
+            )
+        fully_shard(tp_layer, mesh=world_mesh["dp"])
+        persistent = tp_layer.weight
+        before = persistent.to_local().detach().clone()
+        tp_layer.unshard()
+        native = tp_layer.weight
+        full_before = native.to_local().detach().clone()
+        bias_before = tp_layer.bias.to_local().detach().clone()
+        try:
+            with (
+                pytest.raises(ValueError, match="reshard"),
+                enable_weight_access_and_writeback(tp_layer, tp_layer, rollback=True),
+            ):
+                pytest.fail("Rollback exposed a native-full TP registration")
+        finally:
+            # The caller restores its full view before native reshard discards gathered storage.
+            with torch.no_grad():
+                native.to_local().copy_(full_before)
+            tp_layer.reshard()
+        assert tp_layer.weight is persistent
+        torch.testing.assert_close(persistent.to_local(), before, rtol=0, atol=0)
+        expected = nn.functional.linear(inputs, full_before, bias_before)
+        actual = tp_layer(distribute_tensor(inputs, world_mesh["tp"], [Replicate()]))
+        torch.testing.assert_close(actual.to_local(), expected)
+
+    if size >= 4 and size % 2 == 0:
+        hsdp = init_device_mesh("cuda", (2, size // 2), mesh_dim_names=("replicate", "shard"))
+        nested = nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)).cuda(rank)
+        synchronize_state_dict(nested)
+        fully_shard(nested[0], mesh=hsdp)
+        fully_shard(nested, mesh=hsdp["replicate"])
+        originals = dict(nested.named_parameters())
+        before = {
+            name: parameter.to_local().detach().clone() for name, parameter in originals.items()
+        }
+        with (
+            pytest.raises(ValueError, match="same sharding mesh"),
+            enable_weight_access_and_writeback(nested, nested, rollback=True),
+        ):
+            pytest.fail("A parent window exposed a nested HSDP partial shard")
+        for owner in (nested[0], nested[1]):
+            with enable_weight_access_and_writeback(owner, nested, rollback=True):
+                assert owner.weight.shape == (dim, dim)
+        for name, parameter in originals.items():
+            assert nested.get_parameter(name) is parameter
+            torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
 
 
 def test_writeback_root_unwrapped(dist_workers):
@@ -457,3 +539,65 @@ def _test_sharded_root_calibration(rank, size):
 
 def test_sharded_root_calibration(dist_workers):
     dist_workers.run(_test_sharded_root_calibration)
+
+
+def _test_planned_batch_size_then_max_calibration(rank, size):
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 64)).cuda(rank)
+    synchronize_state_dict(model)
+    fully_shard(model[0])
+    fully_shard(model[2])
+    model = fully_shard(model)
+    set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
+    forwards = []
+    model.register_forward_pre_hook(lambda module, args: forwards.append(rank))
+    # What a sample holds in the measured forward: a fortieth of rank 0's free GPU memory, so its
+    # own estimate is about 40 samples, and a sixth of every other rank's, about 6 (4 regulated).
+    held = torch.cuda.mem_get_info()[0] // (40 if rank == 0 else 6)
+
+    def forward_step(model, inputs):
+        model(inputs)
+        return torch.empty(held, dtype=torch.uint8, device=inputs.device)
+
+    # A rank left waiting in the batch size's reduction, or in a gather below, gives up in seconds.
+    with bounded_collectives(seconds=60):
+        batch_size = get_max_batch_size(
+            model, sample_input_single_batch=torch.ones(1, 64).cuda(rank), forward_step=forward_step
+        )
+        sizes = [None] * size
+        dist.all_gather_object(sizes, batch_size)
+        # Every rank takes the smallest any rank's GPU allows, not its own (rank 0's is about 40).
+        assert sizes == [batch_size] * size and batch_size <= 4, sizes
+
+        # An uneven split, which the shard pads so that every rank runs the same steps.
+        data = torch.randn(
+            2 * size * batch_size + 1, 64, generator=torch.Generator().manual_seed(1)
+        )
+        loader = DataLoader(
+            data, batch_size=batch_size, collate_fn=lambda rows: {"input": torch.stack(rows)}
+        )
+        forwards.clear()
+        forward_loop = distributed_forward_loop(
+            model, shard_dataloader(loader, rank, size), device=torch.device("cuda", rank)
+        )
+        mtq.quantize(model, mtq.INT8_DEFAULT_CFG, forward_loop)
+        amaxes = {
+            name: module.amax.float().cpu()
+            for name, module in model.named_modules()
+            if isinstance(module, TensorQuantizer) and module.is_enabled and module.amax is not None
+        }
+        gathered = [None] * size
+        dist.all_gather_object(gathered, (len(forwards), amaxes))
+
+    assert amaxes, "no quantizer was calibrated"
+    for steps, theirs in gathered:
+        assert steps == len(forwards) == 3, gathered  # two whole batches and one of one sample
+        assert theirs.keys() == amaxes.keys()
+        assert all(torch.equal(theirs[name], amax) for name, amax in amaxes.items()), theirs
+
+
+def test_planned_batch_size_then_max_calibration(need_2_gpus, dist_workers):
+    """A model whose plan spreads it over several ranks sizes its calibration batch once for all of
+    them, the smallest any rank's GPU allows, then calibrates each rank's shard with it: every rank
+    runs the same steps, and max calibration gives every rank the same scales."""
+    dist_workers.run(_test_planned_batch_size_then_max_calibration)

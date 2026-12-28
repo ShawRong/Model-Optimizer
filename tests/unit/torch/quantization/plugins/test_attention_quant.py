@@ -52,6 +52,54 @@ class SDPAAttention(nn.Module):
         return F.scaled_dot_product_attention(q, k, v), None
 
 
+class FlatMatmulAttention(nn.Module):
+    def forward(self, q, k, v):
+        scores = torch.matmul(q, k.transpose(-2, -1))
+        probs = torch.softmax(scores, dim=-1)
+        return torch.matmul(probs, v)
+
+
+class FlatBMMAttention(nn.Module):
+    def forward(self, q, k, v):
+        scores = torch.bmm(q, k.transpose(-2, -1))
+        probs = torch.softmax(scores, dim=-1)
+        return torch.bmm(probs, v)
+
+
+class FlatBinMatmulAttention(nn.Module):
+    def forward(self, q, k, v):
+        scores = q @ k.transpose(-2, -1)
+        probs = torch.softmax(scores, dim=-1)
+        return probs @ v
+
+
+class NestedMatmulAttention(nn.Module):
+    def forward(self, q, k, v):
+        return torch.matmul(torch.softmax(torch.matmul(q, k.transpose(-2, -1)), dim=-1), v)
+
+
+class NestedBMMAttention(nn.Module):
+    def forward(self, q, k, v):
+        return torch.bmm(torch.softmax(torch.bmm(q, k.transpose(-2, -1)), dim=-1), v)
+
+
+class NestedBinMatmulAttention(nn.Module):
+    def forward(self, q, k, v):
+        return torch.softmax(q @ k.transpose(-2, -1), dim=-1) @ v
+
+
+class BAddBMMAttention(nn.Module):
+    def forward(self, q, k, v, bias):
+        scores = torch.baddbmm(bias, q, k.transpose(-2, -1))
+        return torch.bmm(torch.softmax(scores, dim=-1), v)
+
+
+class BAddBMMKeywordAttention(nn.Module):
+    def forward(self, q, k, v, bias):
+        scores = torch.baddbmm(input=bias, batch1=q, batch2=k.transpose(-2, -1))
+        return torch.bmm(torch.softmax(scores, dim=-1), v)
+
+
 kv_cache_config = {
     "quant_cfg": [
         {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": {"num_bits": 4}, "enable": True},
@@ -115,6 +163,37 @@ def test_kv_quant_hf(model_getter, attn_cls):
         mtq.unregister(attn_cls)
 
 
+@pytest.mark.parametrize(
+    "attn_cls",
+    [
+        FlatMatmulAttention,
+        FlatBMMAttention,
+        FlatBinMatmulAttention,
+        NestedMatmulAttention,
+        NestedBMMAttention,
+        NestedBinMatmulAttention,
+    ],
+)
+def test_kv_quant_operand_wiring(attn_cls):
+    """Each q/k/v_bmm_quantizer must calibrate on its own operand, whatever the layout."""
+    q, k, v = torch.randn(1, 4, 8), 10 * torch.randn(1, 4, 8), 100 * torch.randn(1, 4, 8)
+    assert mtq.plugins.register_attention_for_kv_quant(attn_cls)
+    try:
+        model = attn_cls()
+        mtq.quantize(model, kv_cache_config, lambda model: model(q, k, v))
+        for name, operand in zip("qkv", (q, k, v)):
+            quantizer = getattr(model, f"{name}_bmm_quantizer")
+            assert quantizer.amax == operand.abs().max(), f"{name}_bmm_quantizer saw another tensor"
+    finally:
+        mtq.unregister(attn_cls)
+
+
+@pytest.mark.parametrize("attn_cls", [BAddBMMAttention, BAddBMMKeywordAttention])
+def test_kv_quant_rejects_baddbmm(attn_cls):
+    """baddbmm takes the additive input first, so its operands cannot be wired by position."""
+    assert not mtq.plugins.register_attention_for_kv_quant(attn_cls)
+
+
 def test_kv_quant_bert():
     """Test KV cache quantization on BERT model with decorated attention."""
     model_test = get_tiny_bert()
@@ -167,6 +246,10 @@ def test_p_qdq_mode_detection():
     sq.num_bits = (2, 1)
     sq.block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
     assert quant_attention._p_qdq_mode() == "nvfp4"
+    # fp8_upcast is a KV-cache format the Triton kernel's P QDQ does not simulate
+    sq.block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True}
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        quant_attention._triton_qdq_attention("nvfp4", None, None, None)
 
     # Static (calibrated) NVFP4 must not map to the dynamic-scale kernel,
     # including configs where a missing "type" key means static.

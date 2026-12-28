@@ -12,107 +12,130 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for ``examples/hf_ptq/example_utils`` helpers.
+"""Unit tests for ``examples/hf_ptq/example_utils`` helpers."""
 
-The per-MTP-convention tests are gone with ``load_mtp_weights``: weights the loader could not
-place are now identified from Transformers' own ``unexpected_keys`` rather than by recognising
-storage layouts, so there is no convention matrix left to enumerate. What remains covers the
-recording path, checkpoint-path resolution, and the sidecar copy.
-"""
-
-import warnings
+import importlib
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
 from _test_utils.examples.hf_ptq_example_utils import example_utils
-from _test_utils.torch.transformers_models import get_tiny_nemotron_h
-from safetensors.torch import save_file
-from transformers import AutoModelForCausalLM, LlamaConfig
+
+import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
 
 
-def _write_safetensors(path, tensors):
-    save_file(tensors, str(path), metadata={"format": "pt"})
-
-
-@pytest.mark.parametrize("loader", ["native", "auto"])
-@pytest.mark.parametrize("trust_remote_code", [False, True])
-def test_mtp_preparation_matches_loader(tmp_path, loader, trust_remote_code):
-    """A native architecture and a remote auto_map must prepare the class actually loaded."""
-    native = pytest.importorskip("transformers.models.nemotron_h.modeling_nemotron_h")
-    mtp_adapter = pytest.importorskip("modelopt.torch.models.nemotron_h.mtp")
-    source = get_tiny_nemotron_h(
-        layers_block_type=["attention" if "attention" in native.MIXER_TYPES else "full_attention"],
-        num_hidden_layers=1,
-        hybrid_override_pattern="*",
-        use_mamba_kernels=False,
-        attn_implementation="eager",
-        dtype=torch.float32,
-        num_nextn_predict_layers=1,
-        mtp_layers_block_type=["attention", "moe"],
+@pytest.mark.parametrize(
+    ("model_type", "architectures"),
+    [
+        ("qwen3_5", None),
+        ("qwen3_5_moe", None),
+        ("llava", ["LlavaForConditionalGeneration"]),
+        ("NemotronH_Nano_VL_V2", ["NemotronH_Nano_VL_V2"]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("calib_with_images", "packed_location", "error"),
+    [
+        (False, None, None),
+        (True, None, None),
+        (False, "root", "pack-quantized"),
+        (False, "text", "pack-quantized"),
+    ],
+)
+def test_fsdp2_vlm_validation(model_type, architectures, calib_with_images, packed_location, error):
+    args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=calib_with_images)
+    config = SimpleNamespace(
+        model_type=model_type,
+        architectures=architectures,
+        vision_config={},
+        text_config=SimpleNamespace(),
     )
-    source.mtp = mtp_adapter._NemotronHMTP(source.config)
-    with torch.no_grad():
-        for parameter in source.parameters():
-            parameter.uniform_(-0.1, 0.1)
-    source.config.architectures = ["NemotronHForCausalLM"]
-    source.config.auto_map = {"AutoModelForCausalLM": "modeling_remote.RemoteNemotronH"}
-    source.config.save_pretrained(tmp_path)
-    _write_safetensors(tmp_path / "model.safetensors", source.state_dict())
-    (tmp_path / "modeling_remote.py").write_text(
-        "from transformers import NemotronHForCausalLM\n"
-        "class RemoteNemotronH(NemotronHForCausalLM):\n"
-        "    pass\n"
+    if packed_location is not None:
+        target = config if packed_location == "root" else config.text_config
+        target.quantization_config = {"quant_method": "compressed-tensors"}
+    expected = pytest.raises(NotImplementedError, match=error) if error else nullcontext()
+    with expected:
+        example_utils.validate_fsdp2_supported(args, config)
+
+
+def test_fsdp2_refuses_a_model_its_spec_lists():
+    """Found by model type, not by what the checkpoint path is called."""
+    args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=False)
+    config = SimpleNamespace(model_type="llava_llama", architectures=["LlavaLlamaModel"])
+    with pytest.raises(NotImplementedError, match="VILA"):
+        example_utils.validate_fsdp2_supported(args, config)
+
+
+def test_fsdp2_refuses_encoder_decoder():
+    args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=False)
+    config = SimpleNamespace(model_type="t5", architectures=["T5ForConditionalGeneration"])
+    config.is_encoder_decoder = True
+    with pytest.raises(NotImplementedError, match="encoder-decoder"):
+        example_utils.validate_fsdp2_supported(args, config)
+
+
+class _ImageOnlyVLM(torch.nn.Module):
+    def forward(self, pixel_values, input_ids=None):  # e.g. Nemotron Nano VL
+        pass
+
+
+class _TextCapableVLM(torch.nn.Module):
+    def forward(self, input_ids=None, pixel_values=None):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("model", "requires_images"),
+    [(_ImageOnlyVLM, True), (_TextCapableVLM, False), (torch.nn.Linear, False)],
+)
+def test_forward_requires_images(model, requires_images):
+    assert example_utils.forward_requires_images(model) is requires_images
+    assert example_utils.forward_requires_images(model.__new__(model)) is requires_images
+
+
+@pytest.mark.parametrize(
+    ("model_class", "calib_with_images", "refused"),
+    [(_ImageOnlyVLM, False, True), (_ImageOnlyVLM, True, False), (_TextCapableVLM, False, False)],
+)
+def test_fsdp2_refuses_image_only_forward_before_loading(
+    monkeypatch, model_class, calib_with_images, refused
+):
+    """Refused from the config alone, before any rank reads the checkpoint, unless images are given."""
+    monkeypatch.setattr(example_utils, "resolve_model_class", lambda *_: model_class)
+    args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=calib_with_images)
+    config = SimpleNamespace(model_type="vlm", architectures=["VLM"], vision_config={})
+    expected = (
+        pytest.raises(NotImplementedError, match="requires image inputs")
+        if refused
+        else nullcontext()
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        if loader == "native":
-            model = example_utils.get_model(
-                str(tmp_path), device="cpu", trust_remote_code=trust_remote_code
-            )
-        else:
-            model = example_utils._from_pretrained_recording(
-                AutoModelForCausalLM,
-                str(tmp_path),
-                model_type=source.config.model_type,
-                trust_remote_code=trust_remote_code,
-            )
-    expected_class = (
-        "RemoteNemotronH" if loader == "auto" and trust_remote_code else "NemotronHForCausalLM"
+    with expected:
+        example_utils.validate_fsdp2_supported(args, config)
+
+
+@pytest.mark.parametrize(
+    ("ranks", "qformat", "recipe", "refused"),
+    [
+        (2, "w4a8_awq_beta", None, True),
+        (2, "fp8", "general/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits", True),
+        (2, "fp8", None, False),
+        (1, "w4a8_awq_beta", None, False),
+    ],
+)
+def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
+    monkeypatch, ranks, qformat, recipe, refused
+):
+    """Each rank would fold its own AWQ scale into its weight shard, which the library refuses
+    only once the model is loaded: the example refuses at argument validation."""
+    monkeypatch.setattr(example_utils.dist_utils, "size", lambda: ranks)
+    args = SimpleNamespace(local_checkpoint_path="local-model", qformat=qformat, recipe=recipe)
+    expected = (
+        pytest.raises(NotImplementedError, match="AWQ calibration") if refused else nullcontext()
     )
-    assert type(model).__name__ == expected_class
-    assert model.state_dict().keys() == source.state_dict().keys()
-    for name, value in source.state_dict().items():
-        torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
-    assert not any("MTP weights may remain unquantized" in str(w.message) for w in caught)
-
-
-@pytest.mark.parametrize("failure_at", [1, 2])
-def test_get_model_preserves_preparation_error(monkeypatch, tmp_path, failure_at):
-    config = LlamaConfig(architectures=["LlamaForCausalLM"])
-    monkeypatch.setattr(example_utils.AutoConfig, "from_pretrained", lambda *a, **k: config)
-    calls = 0
-
-    def prepare(*args, model_class):
-        nonlocal calls
-        calls += 1
-        assert args == (config.model_type, str(tmp_path), False)
-        assert model_class.__name__ == "LlamaForCausalLM"
-        if calls == failure_at:
-            raise ValueError("MTP preparation failed")
-        return nullcontext()
-
-    monkeypatch.setattr(example_utils, "prepare_model_for_loading", prepare)
-    with pytest.raises(ValueError, match="MTP preparation failed"):
-        example_utils.get_model(str(tmp_path), device="cpu")
-    assert calls == failure_at
-
-
-# ---------- get_original_hf_quant_method -------------------------------------
-# get_model uses this to detect native MXFP4 checkpoints (e.g. openai/gpt-oss-*) and load
-# them dequantized to BF16 GptOssExperts (so ModelOpt can quantize/export the experts).
+    with expected:
+        example_utils.validate_fsdp2_supported(args, SimpleNamespace(model_type="llama"))
 
 
 @pytest.mark.parametrize(
@@ -134,526 +157,137 @@ def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorit
     assert quant_cfg["algorithm"] == expected
 
 
-def test_get_original_hf_quant_method_mxfp4_dict():
-    # gpt-oss layout: quantization_config is a plain dict carrying quant_method.
-    cfg = SimpleNamespace(
-        quantization_config={"quant_method": "mxfp4", "modules_to_not_convert": []}
-    )
-    assert example_utils.get_original_hf_quant_method(cfg) == "mxfp4"
-
-
-def test_get_original_hf_quant_method_object():
-    # Some configs expose quantization_config as an object with a quant_method attribute.
-    cfg = SimpleNamespace(quantization_config=SimpleNamespace(quant_method="fp8"))
-    assert example_utils.get_original_hf_quant_method(cfg) == "fp8"
-
-
-def test_get_original_hf_quant_method_nested_text_config():
-    # Multi-modal models nest the quantization_config under text_config.
-    cfg = SimpleNamespace(
-        text_config=SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
-    )
-    assert example_utils.get_original_hf_quant_method(cfg) == "mxfp4"
-
-
-def test_get_original_hf_quant_method_none_for_unquantized():
-    assert example_utils.get_original_hf_quant_method(SimpleNamespace()) is None
-    assert (
-        example_utils.get_original_hf_quant_method(SimpleNamespace(quantization_config=None))
-        is None
-    )
-
-
-# ---------- _resolve_init_config ---------------------------------------------
-
-
-def _remote_config():
-    # Config whose class module lives under "transformers_modules" (remote code).
-    cls = type("_RemoteConfig", (), {"__module__": "transformers_modules.ckpt.config"})
-    return cls()
-
-
-def test_resolve_init_config_rederives_for_remote_config():
-    builtin_cfg = SimpleNamespace()
-    with patch.object(
-        example_utils.AutoConfig, "from_pretrained", return_value=builtin_cfg
-    ) as mock:
-        out = example_utils._resolve_init_config(
-            _remote_config(), object, "/ckpt", {"trust_remote_code": True}
-        )
-    assert out is builtin_cfg
-    mock.assert_called_once_with("/ckpt")  # trust_remote_code stripped
-
-
-def test_resolve_init_config_keeps_non_remote_config():
-    cfg = SimpleNamespace()  # module is "types", not remote
-    with patch.object(example_utils.AutoConfig, "from_pretrained") as mock:
-        assert example_utils._resolve_init_config(cfg, object, "/ckpt", {}) is cfg
-    mock.assert_not_called()
-
-
-def test_resolve_init_config_falls_back_when_rederive_raises():
-    cfg = _remote_config()
-    with patch.object(example_utils.AutoConfig, "from_pretrained", side_effect=ValueError()):
-        assert example_utils._resolve_init_config(cfg, object, "/ckpt", {}) is cfg
+_TOY_BACKEND = {"num_bits": 8, "axis": None, "backend": "toy_backend"}
+_INT8 = {"num_bits": 8, "axis": None}
+_TOY_WEIGHTS = {"quantizer_name": "*weight_quantizer", "cfg": _TOY_BACKEND}
+_EXPORT_ARGS = {"vllm_fakequant_export": False, "sparsity_fmt": "dense", "qformat": "fp8"}
 
 
 @pytest.mark.parametrize(
-    (
-        "architecture",
-        "model_class_name",
-        "expected_config_dtype_kwarg",
-        "unexpected_config_dtype_kwarg",
-    ),
+    ("entries", "offloaded", "export_converter", "refused"),
     [
-        ("DeciLMForCausalLM", "AutoModelForCausalLM", "torch_dtype", "dtype"),
-        ("LlamaForCausalLM", "LlamaForCausalLM", "dtype", "torch_dtype"),
-    ],
-)
-def test_get_model_uses_expected_dtype_kwarg(
-    monkeypatch,
-    architecture,
-    model_class_name,
-    expected_config_dtype_kwarg,
-    unexpected_config_dtype_kwarg,
-):
-    calls = {}
-    hf_config = SimpleNamespace(
-        architectures=[architecture],
-        dtype=torch.float16,
-        model_type="llama",
-        torch_dtype=torch.bfloat16,
-    )
-
-    class FakeModel:
-        def eval(self):
-            calls["eval"] = True
-
-    class FakeAutoModelForCausalLM:
-        @staticmethod
-        def from_config(config, **kwargs):
-            calls["from_config"] = kwargs
-            assert config is hf_config
-            assert kwargs[expected_config_dtype_kwarg] is torch.float16
-            assert unexpected_config_dtype_kwarg not in kwargs
-            assert "max_memory" not in kwargs
-            return FakeModel()
-
-        @staticmethod
-        def from_pretrained(*args, output_loading_info=False, **kwargs):
-            calls["from_pretrained"] = kwargs
-            assert "dtype" not in kwargs
-            assert kwargs["torch_dtype"] is torch.float16
-            m = FakeModel()
-            return (m, {"unexpected_keys": []}) if output_loading_info else m
-
-    class FakeLlamaForCausalLM(FakeAutoModelForCausalLM):
-        _from_config = FakeAutoModelForCausalLM.from_config
-
-        @staticmethod
-        def from_pretrained(*args, output_loading_info=False, **kwargs):
-            calls["from_pretrained"] = kwargs
-            assert kwargs["dtype"] == "auto"
-            assert "torch_dtype" not in kwargs
-            m = FakeModel()
-            return (m, {"unexpected_keys": []}) if output_loading_info else m
-
-    monkeypatch.setattr(
-        example_utils.AutoConfig,
-        "from_pretrained",
-        lambda *args, **kwargs: hf_config,
-    )
-    if model_class_name == "AutoModelForCausalLM":
-        monkeypatch.setattr(example_utils, "AutoModelForCausalLM", FakeAutoModelForCausalLM)
-        monkeypatch.delattr(example_utils.transformers, architecture, raising=False)
-    else:
-        monkeypatch.setattr(example_utils.transformers, model_class_name, FakeLlamaForCausalLM)
-    monkeypatch.setattr(example_utils, "is_nemotron_vl", lambda config: False)
-    monkeypatch.setattr(example_utils, "is_speculative", lambda config: False)
-    monkeypatch.setattr(example_utils, "init_empty_weights", lambda include_buffers: nullcontext())
-    monkeypatch.setattr(example_utils, "get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(example_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0})
-
-    model = example_utils.get_model("checkpoint", device="cpu", trust_remote_code=True)
-
-    assert isinstance(model, FakeModel)
-    assert calls["eval"]
-    if expected_config_dtype_kwarg == "torch_dtype":
-        assert calls["from_config"]["trust_remote_code"] is True
-    else:
-        assert "trust_remote_code" not in calls["from_config"]
-    assert calls["from_pretrained"]["trust_remote_code"] is True
-
-
-@pytest.mark.parametrize(
-    ("model_type", "architecture", "device_count", "expected_device_map"),
-    [
-        # DiffusionGemma ties encoder/decoder weights; "auto" can split a tied pair
-        # across GPUs, so multi-GPU loads must fall back to "sequential".
-        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 2, "sequential"),
-        # Detection must also work off ``architectures`` alone, without ``model_type``.
-        (None, "DiffusionGemmaForConditionalGeneration", 2, "sequential"),
-        # Single GPU cannot split a tied pair, so it keeps the unrestricted "auto" map.
-        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 1, "auto"),
-        # "gemma" is a substring of "diffusiongemma"; other Gemmas must not match.
-        ("gemma3", "Gemma3ForCausalLM", 2, "auto"),
-    ],
-)
-def test_get_model_device_map_for_diffusion_gemma(
-    monkeypatch, model_type, architecture, device_count, expected_device_map
-):
-    calls = {}
-    hf_config = SimpleNamespace(
-        architectures=[architecture],
-        dtype=torch.float16,
-        model_type=model_type,
-        torch_dtype=torch.bfloat16,
-    )
-
-    class FakeModel:
-        def eval(self):
-            calls["eval"] = True
-
-        def parameters(self):
-            return iter(())
-
-    class FakeArchitecture:
-        @staticmethod
-        def _from_config(config, **kwargs):
-            return FakeModel()
-
-        @staticmethod
-        def from_pretrained(*args, output_loading_info=False, **kwargs):
-            calls["from_pretrained"] = kwargs
-            m = FakeModel()
-            return (m, {"unexpected_keys": []}) if output_loading_info else m
-
-    monkeypatch.setattr(
-        example_utils.AutoConfig, "from_pretrained", lambda *args, **kwargs: hf_config
-    )
-    # Set rather than delete: ``transformers`` lazy-imports, so a deleted real class
-    # (e.g. Gemma3ForCausalLM) reappears on the next ``hasattr`` and the real one loads.
-    # raising=False: DiffusionGemma may not exist in the installed transformers.
-    monkeypatch.setattr(example_utils.transformers, architecture, FakeArchitecture, raising=False)
-    monkeypatch.setattr(example_utils, "is_nemotron_vl", lambda config: False)
-    monkeypatch.setattr(example_utils, "is_speculative", lambda config: False)
-    monkeypatch.setattr(example_utils, "init_empty_weights", lambda include_buffers: nullcontext())
-    monkeypatch.setattr(example_utils, "get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(example_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0})
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
-
-    example_utils.get_model("checkpoint", device="cuda", trust_remote_code=True)
-
-    assert calls["from_pretrained"]["device_map"] == expected_device_map
-    # Sequential caps per-GPU memory; "auto" must stay unrestricted.
-    if expected_device_map == "sequential":
-        assert calls["from_pretrained"]["max_memory"] == {0: 1024 * 0.8}
-    else:
-        assert "max_memory" not in calls["from_pretrained"]
-
-
-@pytest.mark.parametrize(
-    ("hf_config", "expected"),
-    [
-        (SimpleNamespace(model_type="diffusion_gemma", architectures=None), True),
-        (SimpleNamespace(model_type=None, architectures=["DiffusionGemmaForCausalLM"]), True),
-        (SimpleNamespace(model_type="gemma3", architectures=["Gemma3ForCausalLM"]), False),
-        # Multi-modal wrappers keep the family name on the nested ``text_config``.
-        (
-            SimpleNamespace(
-                model_type="multimodal",
-                architectures=["SomeWrapperForConditionalGeneration"],
-                text_config=SimpleNamespace(model_type="diffusion_gemma"),
-            ),
+        pytest.param([_TOY_WEIGHTS], True, True, True, id="offloaded"),
+        pytest.param([_TOY_WEIGHTS], False, True, False, id="not-offloaded"),
+        pytest.param([_TOY_WEIGHTS], True, False, False, id="backend-without-converter"),
+        pytest.param(
+            # A list of quantizer attributes, as W4A8's, the backend's the second.
+            [{**_TOY_WEIGHTS, "cfg": [{"num_bits": 4, "block_sizes": {-1: 8}}, _TOY_BACKEND]}],
             True,
-        ),
-        (
-            SimpleNamespace(
-                model_type="multimodal",
-                text_config=SimpleNamespace(architectures=["DiffusionGemmaForCausalLM"]),
-            ),
             True,
+            True,
+            id="sequential",
         ),
-        # A non-DiffusionGemma nested config must not match.
-        (
-            SimpleNamespace(
-                model_type="multimodal", text_config=SimpleNamespace(model_type="gemma3")
-            ),
+        pytest.param(
+            [_TOY_WEIGHTS, {"quantizer_name": "*weight_quantizer", "cfg": _INT8}],
+            True,
+            True,
             False,
+            id="backend-replaced",
         ),
-        # Stub configs may omit either attribute entirely.
-        (SimpleNamespace(), False),
+        pytest.param(
+            [_TOY_WEIGHTS, {"quantizer_name": "*weight_quantizer", "enable": False}],
+            True,
+            True,
+            False,
+            id="later-disabled",
+        ),
+        pytest.param(
+            [
+                {**_TOY_WEIGHTS, "enable": False},
+                {"quantizer_name": "*weight_quantizer", "enable": True},
+            ],
+            True,
+            True,
+            True,
+            id="disabled-then-enabled",
+        ),
+        pytest.param(
+            [
+                {"quantizer_name": "*weight_quantizer", "cfg": _INT8},
+                {"quantizer_name": "*no_such_layer*weight_quantizer", "cfg": _TOY_BACKEND},
+            ],
+            True,
+            True,
+            False,
+            id="unmatched-pattern",
+        ),
     ],
 )
-def test_is_diffusion_gemma(hf_config, expected):
-    assert example_utils.is_diffusion_gemma(hf_config) is expected
-
-
-@pytest.mark.parametrize(
-    ("trust_remote_code", "expect_bundled_code"),
-    [(True, True), (False, False)],
-)
-def test_get_model_deepseek_honors_trust_remote_code(
-    monkeypatch, trust_remote_code, expect_bundled_code
+def test_an_offloaded_model_is_refused_if_an_enabled_quantizer_has_a_converter_backend(
+    monkeypatch, entries, offloaded, export_converter, refused
 ):
-    """DeepSeek ships bundled modeling code; --trust_remote_code selects it, else built-in."""
-    used = {}
-    hf_config = SimpleNamespace(
-        architectures=["DeepseekV3ForCausalLM"],
-        dtype=torch.bfloat16,
-        model_type="deepseek_v3",
-        torch_dtype=torch.bfloat16,
-    )
+    """The export runs no export converter on an offloaded model. hf_ptq refuses one from the final
+    state of the configured quantizers, which the entries set in order."""
+    monkeypatch.setattr(example_utils, "has_accelerate_offload", lambda model: offloaded)
+    converter = (lambda model: None) if export_converter else None
+    register_quant_backend("toy_backend", lambda inputs, q: inputs, export_converter=converter)
+    quant_cfg = {
+        "quant_cfg": [{"quantizer_name": "*", "enable": False}, *entries],
+        "algorithm": None,
+    }
+    try:
+        model = mtq.quantize(torch.nn.Sequential(torch.nn.Linear(16, 16)), quant_cfg)
+        with pytest.raises(NotImplementedError, match="offloaded") if refused else nullcontext():
+            example_utils.refuse_offloaded_export_converters(
+                SimpleNamespace(**_EXPORT_ARGS), None, model, model
+            )
+    finally:
+        unregister_quant_backend("toy_backend")
 
-    class FakeModel:
-        def eval(self):
-            return None
 
-    def _record(tag):
-        class Fake:
-            @staticmethod
-            def from_config(config, **kwargs):
-                used["path"] = tag
-                return FakeModel()
-
-            _from_config = from_config
-
-            @staticmethod
-            def from_pretrained(*args, output_loading_info=False, **kwargs):
-                used["path"] = tag
-                m = FakeModel()
-                return (m, {"unexpected_keys": []}) if output_loading_info else m
-
-        return Fake
-
-    monkeypatch.setattr(example_utils.AutoConfig, "from_pretrained", lambda *a, **k: hf_config)
-    monkeypatch.setattr(example_utils, "AutoModelForCausalLM", _record("bundled"))
+@pytest.mark.parametrize(
+    ("offloaded", "export", "calibration_only", "refused"),
+    [
+        pytest.param(True, {}, False, True, id="offloaded"),
+        pytest.param(True, {}, True, True, id="offloaded-calibration-only"),
+        pytest.param(True, {"vllm_fakequant_export": True}, False, False, id="vllm-fakequant"),
+        pytest.param(True, {"sparsity_fmt": "sparsegpt"}, False, False, id="tensorrt-llm"),
+        pytest.param(False, {}, False, False, id="not-offloaded"),
+    ],
+)
+def test_hf_ptq_refuses_an_offloaded_converter_backend_before_calibrating(
+    monkeypatch, offloaded, export, calibration_only, refused
+):
+    """On an offloaded model, hf_ptq configures the quantizers before calibrating, so it refuses a
+    backend whose export converter the export would not run before the calibration data runs."""
+    hf_ptq = importlib.import_module("hf_ptq")
+    for module in (hf_ptq, example_utils):
+        monkeypatch.setattr(module, "has_accelerate_offload", lambda model: offloaded)
+    batches = []
     monkeypatch.setattr(
-        example_utils.transformers, "DeepseekV3ForCausalLM", _record("builtin"), raising=False
+        hf_ptq,
+        "create_forward_loop",
+        lambda **kwargs: lambda model: batches.append(model(torch.randn(2, 16))),
     )
-    monkeypatch.setattr(example_utils, "is_nemotron_vl", lambda config: False)
-    monkeypatch.setattr(example_utils, "is_speculative", lambda config: False)
-    monkeypatch.setattr(example_utils, "init_empty_weights", lambda include_buffers: nullcontext())
-    monkeypatch.setattr(example_utils, "get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(example_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0})
-
-    example_utils.get_model("checkpoint", device="cpu", trust_remote_code=trust_remote_code)
-
-    assert used["path"] == ("bundled" if expect_bundled_code else "builtin")
-
-
-# ---------- get_tokenizer ----------------------------------------------------
-
-
-class _StubTokenizer:
-    """Minimal stand-in for a PreTrainedTokenizer."""
-
-    def __init__(self, pad_token, eos_token="<|eos|>"):
-        self.pad_token = pad_token
-        self.eos_token = eos_token
-
-
-@pytest.mark.parametrize(
-    ("pad_token", "eos_token", "expected_pad"),
-    [
-        # Valid existing pad token must be preserved unchanged.
-        ("<|endoftext|>", "<|im_end|>", "<|endoftext|>"),
-        # <unk> as pad must also be preserved (only None triggers the fallback).
-        ("<unk>", "<|im_end|>", "<unk>"),
-        # Missing pad token falls back to eos_token.
-        (None, "<|im_end|>", "<|im_end|>"),
-    ],
-)
-def test_get_tokenizer_pad_token(monkeypatch, pad_token, eos_token, expected_pad):
-    stub = _StubTokenizer(pad_token=pad_token, eos_token=eos_token)
-    monkeypatch.setattr(example_utils.AutoTokenizer, "from_pretrained", lambda *a, **k: stub)
-    tok = example_utils.get_tokenizer("/fake/path")
-    assert tok.pad_token == expected_pad
-
-
-def _layerwise(**kwargs):
-    return {"enable": True, **kwargs}
-
-
-def _blocks(quant_cfg):
-    algorithm = quant_cfg["algorithm"]
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    return [e["layerwise"] for e in entries if "layerwise" in e]
-
-
-@pytest.mark.parametrize(
-    ("algorithm", "expected"),
-    [
-        pytest.param(
-            {"method": "max", "layerwise": _layerwise(export_dir="/placeholder")},
-            ["/out.layerwise_resume"],
-            id="single-entry",
-        ),
-        pytest.param(
-            [
-                {"method": "awq", "layerwise": _layerwise()},
-                {"method": "max", "layerwise": _layerwise(export_dir="/placeholder")},
-            ],
-            [None, "/out.layerwise_resume"],
-            id="only-the-exporting-entry",
-        ),
-        pytest.param(
-            [
-                {"method": "awq", "layerwise": _layerwise(checkpoint_dir="/theirs")},
-                {"method": "max", "layerwise": _layerwise(export_dir="/placeholder")},
-            ],
-            ["/theirs", "/out.layerwise_resume"],
-            id="another-entrys-explicit-path-is-not-this-ones",
-        ),
-    ],
-)
-def test_default_layerwise_resume_dir_targets_the_exporting_entry(algorithm, expected):
-    """Only the pass that exports gets a derived resume dir, and only if it lacks one."""
-    updated, changed = example_utils.default_layerwise_resume_dir({"algorithm": algorithm}, "/out")
-
-    assert [b.get("checkpoint_dir") for b in _blocks(updated)] == expected
-    assert changed is True
-
-
-def test_resolve_checkpoint_dir_keeps_each_entrys_base():
-    """Two layerwise passes must not resolve onto one manifest."""
-    algorithm = [
-        {"method": "awq", "layerwise": _layerwise(checkpoint_dir="/theirs")},
-        {"method": "max", "layerwise": _layerwise(checkpoint_dir="/ours", export_dir="/ph")},
+    register_quant_backend("toy_backend", lambda inputs, q: inputs, export_converter=lambda m: None)
+    entries = [
+        {"quantizer_name": "*", "enable": False},
+        _TOY_WEIGHTS,
+        {"quantizer_name": "*input_quantizer", "cfg": _INT8},
     ]
-
-    updated, resolved = example_utils.resolve_checkpoint_dir({"algorithm": algorithm}, "/m/Model")
-
-    theirs, ours = (b["checkpoint_dir"] for b in _blocks(updated))
-    assert theirs.startswith("/theirs/") and ours.startswith("/ours/")
-    assert theirs != ours
-    # The exporting pass owns the path the caller reports.
-    assert resolved == ours
-
-
-@pytest.mark.parametrize(
-    ("algorithm", "match"),
-    [
-        pytest.param(
-            [
-                {"layerwise": _layerwise(export_dir="/a")},
-                {"layerwise": _layerwise(export_dir="/b")},
-            ],
-            "only one calibration pass",
-            id="two-exporting-entries",
-        ),
-        pytest.param(
-            [{"layerwise": _layerwise(export_dir="/a")}, {"method": "max"}],
-            "must be the last",
-            id="a-later-pass-would-change-the-model",
-        ),
-    ],
-)
-def test_set_layerwise_export_dir_refuses_ambiguous_ownership(algorithm, match):
-    with pytest.raises(ValueError, match=match):
-        example_utils.set_layerwise_export_dir({"algorithm": algorithm}, "/out")
-
-
-class _Block:
-    """A config object, as the deprecated ``--auto_quantize_*`` path builds."""
-
-    def __init__(self, **fields):
-        self._fields = fields
-
-    def model_dump(self):
-        return dict(self._fields)
-
-
-class _Recipe:
-    def __init__(self, algorithm):
-        self.quantize = SimpleNamespace(algorithm=algorithm)
-
-
-@pytest.mark.parametrize(
-    ("recipe", "expected"),
-    [
-        pytest.param(None, [], id="no-recipe"),
-        pytest.param(_Recipe(None), [], id="no-algorithm"),
-        pytest.param(_Recipe({"method": "max"}), [], id="algorithm-without-layerwise"),
-        pytest.param(
-            _Recipe({"method": "max", "layerwise": {"enable": True}}),
-            [{"enable": True}],
-            id="dict-entry",
-        ),
-        pytest.param(
-            _Recipe(
-                [
-                    {"method": "awq", "layerwise": {"enable": True}},
-                    {"method": "max", "layerwise": {"enable": True, "export_dir": "/x"}},
-                ]
-            ),
-            [{"enable": True}, {"enable": True, "export_dir": "/x"}],
-            id="list-keeps-algorithm-order",
-        ),
-        pytest.param(
-            _Recipe(SimpleNamespace(layerwise=_Block(enable=True, export_dir="/x"))),
-            [{"enable": True, "export_dir": "/x"}],
-            id="config-object-entry",
-        ),
-    ],
-)
-def test_recipe_layerwise_blocks(recipe, expected):
-    """Both recipe shapes normalize to dicts, so callers need no shape-aware access."""
-    assert example_utils.recipe_layerwise_blocks(recipe) == expected
-
-
-# --- carry-over of weights the loader could not place -------------------------------------------
-
-
-class _StubAuto:
-    """Minimal stand-in for an ``AutoModelFor*`` class."""
-
-    def __init__(self, unexpected, model=None):
-        self._unexpected = unexpected
-        self._model = model if model is not None else SimpleNamespace()
-        self.saw_output_loading_info = None
-        self.saw_kwargs = None
-
-    def from_pretrained(self, ckpt_path, output_loading_info=False, **kwargs):
-        self.saw_output_loading_info = output_loading_info
-        self.saw_kwargs = kwargs
-        return self._model, {
-            "missing_keys": [],
-            "unexpected_keys": list(self._unexpected),
-            "mismatched_keys": [],
-            "error_msgs": [],
-        }
-
-
-def test_from_pretrained_recording_asks_the_loader_for_its_accounting(tmp_path):
-    """The point of this path: take unexpected_keys from the loader rather than re-deriving it."""
-    auto = _StubAuto(["mtp.layers.0.eh_proj.weight", "mtp.fc.weight"])
-    model = example_utils._from_pretrained_recording(auto, str(tmp_path), device_map="cpu")
-
-    assert auto.saw_output_loading_info is True, "must request the loading info"
-    assert auto.saw_kwargs == {"device_map": "cpu"}, "caller kwargs must pass through untouched"
-    assert model._modelopt_unplaced_source_keys == [
-        "mtp.fc.weight",
-        "mtp.layers.0.eh_proj.weight",
-    ], "recorded sorted, so export order is stable"
-    assert model._modelopt_source_checkpoint == str(tmp_path)
-
-
-def test_from_pretrained_recording_is_quiet_when_everything_was_placed(tmp_path):
-    """Record an empty answer too, so the exporter can tell 'nothing to carry' from 'never asked'."""
-    auto = _StubAuto([])
-    model = example_utils._from_pretrained_recording(auto, str(tmp_path))
-
-    assert model._modelopt_unplaced_source_keys == []
-    assert model._modelopt_source_checkpoint == str(tmp_path)
-
-
-def test_recording_is_architecture_agnostic(tmp_path):
-    """Nothing keys off the string 'mtp': an auxiliary tower is carried by the same rule."""
-    auto = _StubAuto(["aux_tower.blocks.0.weight", "something_else.weight"])
-    model = example_utils._from_pretrained_recording(auto, str(tmp_path))
-
-    assert model._modelopt_unplaced_source_keys == [
-        "aux_tower.blocks.0.weight",
-        "something_else.weight",
-    ]
+    quant_cfg = {"quant_cfg": entries, "algorithm": "max"}
+    args = SimpleNamespace(
+        **{**_EXPORT_ARGS, **export},
+        calib_with_images=False,
+        use_fsdp2=False,
+        specdec_offline_dataset=None,
+        layerwise_export=False,
+    )
+    try:
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16))
+        if calibration_only:  # as low_memory_mode, which inserts the quantizers at load
+            model = mtq.quantize(model, {**quant_cfg, "algorithm": None})
+        with pytest.raises(NotImplementedError, match="offloaded") if refused else nullcontext():
+            hf_ptq.mono_quantize(
+                args,
+                quant_cfg,
+                model,
+                model,
+                model_type=None,
+                calibration_only=calibration_only,
+                calib_dataloader=None,
+                vlm_wrapper=False,
+            )
+        assert len(batches) == (0 if refused else 1)
+    finally:
+        unregister_quant_backend("toy_backend")

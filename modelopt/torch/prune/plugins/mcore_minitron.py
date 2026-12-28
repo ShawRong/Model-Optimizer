@@ -115,6 +115,14 @@ SUPPORTED_HPARAMS = {
 # to the surviving layers on depth pruning. Integer/None cadence values are ignored (need no update).
 _PER_LAYER_CONFIG_PATTERNS = ("linear_attention_freq", "moe_layer_freq")
 
+# Per-layer state newer MCore ``HybridStack`` keeps index-aligned with ``decoder.layers``.
+_HYBRID_STACK_LAYER_STATE = (
+    "layer_config_list",
+    "num_layers_per_pipeline_rank",
+    "_execution_layer_indices",
+    "_execution_layer_config_list",
+)
+
 __all__ = [
     "SUPPORTED_HPARAMS",
     "MCoreMinitronConfig",
@@ -143,10 +151,20 @@ def _slice_per_layer_pattern(pattern: list | tuple | str, dropped_layers: set[in
 
     ``pattern`` is indexed by the original 1-indexed layer number (a list/tuple such as
     ``linear_attention_freq`` or a hybrid block-type string such as ``"M*M-"``). Entries whose
-    layer number is in ``dropped_layers`` are removed.
+    layer number is in ``dropped_layers`` are removed. Hybrid strings keep their ``|`` PP
+    boundaries and ``/...`` MTP suffix, which are not layers.
     """
-    kept = [p for i, p in enumerate(pattern) if (i + 1) not in dropped_layers]
-    return "".join(kept) if isinstance(pattern, str) else type(pattern)(kept)
+    if not isinstance(pattern, str):
+        return type(pattern)(p for i, p in enumerate(pattern) if (i + 1) not in dropped_layers)
+    main, sep, mtp = pattern.partition("/")
+    kept, layer_number = [], 0
+    for c in main:
+        if c != "|":
+            layer_number += 1
+            if layer_number in dropped_layers:
+                continue
+        kept.append(c)
+    return "".join(kept) + sep + mtp
 
 
 def drop_mcore_language_model_layers(model: nn.Module, *, layers_to_drop: list[int]) -> None:
@@ -167,6 +185,11 @@ def drop_mcore_language_model_layers(model: nn.Module, *, layers_to_drop: list[i
     assert isinstance(model, supported_model_types), (
         f"Model should have one of {supported_model_types} submodule, got {model}"
     )
+    decoder = model.decoder
+    is_hybrid_stack = hasattr(decoder, "_execution_layer_indices")
+    assert not is_hybrid_stack or decoder._execution_layer_indices == list(
+        range(len(decoder.layers))
+    ), "Dropping grouped hybrid layers (e.g. shortcut MoE blocks) is not supported."
     print_rank_0(f"Dropping decoder layers {layers_to_drop} (1-indexed) from model.")
 
     # get the number of layers remaining in each pp rank
@@ -192,13 +215,19 @@ def drop_mcore_language_model_layers(model: nn.Module, *, layers_to_drop: list[i
 
     # reindex kept layers, exclude sharded state dict for dropped layers
     layer_number = sum(layers_remaining_per_pp[: get_pipeline_model_parallel_rank()]) + 1
-    kept_layers = []
-    for layer in model.decoder.layers:
-        if layer.layer_number not in layers_to_drop:
-            layer.layer_number = layer_number
-            layer_number += 1
-            kept_layers.append(layer)
-    model.decoder.layers = nn.ModuleList(kept_layers)
+    kept_indices = [
+        i for i, layer in enumerate(decoder.layers) if layer.layer_number not in layers_to_drop
+    ]
+    kept_layers = [decoder.layers[i] for i in kept_indices]
+    for layer in kept_layers:
+        layer.layer_number = layer_number
+        layer_number += 1
+    decoder.layers = nn.ModuleList(kept_layers)
+    if is_hybrid_stack:
+        decoder.layer_config_list = [decoder.layer_config_list[i] for i in kept_indices]
+        decoder.num_layers_per_pipeline_rank = len(kept_layers)
+        decoder._execution_layer_indices = list(range(len(kept_layers)))
+        decoder._execution_layer_config_list = list(decoder.layer_config_list)
 
     model.config.num_layers = new_num_layers
 
@@ -259,6 +288,10 @@ class MCoreMinitronSearcher(BaseSearcher):
         filter using them raises `KeyError`). Like `score_func`, it is assumed
         unchanged when resuming from a `checkpoint`, since rejected candidates are not cached.
     - `top_k`: Number of candidates to consider for score_func validation (default: 10).
+    - `layer_group_size`: Consecutive decoder layers (hybrid pattern positions) that form one
+        layer of the source checkpoint, e.g. 2 for Megatron-Bridge's hybrid Qwen3.5, whose HF
+        layers each span a mixer and an MLP position (default: 1). Depth pruning ranks such groups
+        by their summed scores and drops them whole, so ``num_layers`` must be a multiple of it.
     - `seq_length`: Sequence length for KV-cache memory estimate (default: 4096).
         Only used with the ``memory_mb`` constraint.
     - `batch_size`: Batch size for KV-cache and Mamba-state memory estimate (default: 1).
@@ -285,6 +318,7 @@ class MCoreMinitronSearcher(BaseSearcher):
             "hparams_to_skip": None,
             "candidate_filter": None,
             "top_k": 10,
+            "layer_group_size": 1,
             # Memory footprint config (only used with memory_mb constraint)
             "seq_length": 4096,
             "batch_size": 1,
@@ -370,6 +404,22 @@ class MCoreMinitronSearcher(BaseSearcher):
             "Input should be unwrapped MCore model!"
         )
 
+        group_size = self.config["layer_group_size"]
+        if group_size > 1:
+            # Each PP stage must hold whole groups, else dropping one would span two stages. Checked
+            # on all ranks so that every rank raises, rather than one while the rest calibrate.
+            stage_sizes = dist.DistributedProcessGroup.get_dist_syncd_obj(
+                [len(self.model.decoder.layers)],
+                dist.DistributedProcessGroup(get_pipeline_model_parallel_group()),
+                op=lambda all_sizes: [n for sizes in all_sizes for n in sizes],
+            )
+            num_layers = (export_config or {}).get("num_layers", group_size)
+            if num_layers % group_size or any(n % group_size for n in stage_sizes):
+                raise ValueError(
+                    f"num_layers ({num_layers}) and the layers per PP stage ({stage_sizes}) must "
+                    f"be multiples of {group_size=}."
+                )
+
     def run_search(self) -> None:
         """Run forward loop to collect activations, sort parameters, and prune the model."""
         print_mcore_model_stats(
@@ -407,6 +457,16 @@ class MCoreMinitronSearcher(BaseSearcher):
                 for layer, _ in sorted(self.layer_scores.items(), key=lambda x: x[1], reverse=True)
             ]
             assert sorted(self.sorted_layers) == list(range(1, self.model.config.num_layers + 1))
+            group_size = self.config["layer_group_size"]
+            if group_size > 1:
+                # Rank whole groups by their summed scores, so dropping the lowest-ranked layers
+                # never splits one.
+                groups = [
+                    list(range(start, start + group_size))
+                    for start in range(1, self.model.config.num_layers + 1, group_size)
+                ]
+                groups.sort(key=lambda g: sum(self.layer_scores[n] for n in g), reverse=True)
+                self.sorted_layers = [n for g in groups for n in g]
         else:
             assert (
                 self.constraints.keys() == {"export_config"}
@@ -445,6 +505,11 @@ class MCoreMinitronSearcher(BaseSearcher):
             if isinstance(getattr(model.config, attr, None), (list, tuple))
         }
         saved_hybrid = getattr(model, hybrid_key) if hybrid_key else None
+        saved_stack_state = {
+            attr: getattr(model.decoder, attr)
+            for attr in _HYBRID_STACK_LAYER_STATE
+            if hasattr(model.decoder, attr)
+        }
         try:
             self._prune(export_config)
             yield
@@ -456,6 +521,8 @@ class MCoreMinitronSearcher(BaseSearcher):
             for offset, layer in enumerate(all_layers):
                 layer.layer_number = start_layer_number + offset
             model.decoder.layers = all_layers
+            for attr, value in saved_stack_state.items():
+                setattr(model.decoder, attr, value)
             sample(model, sample_func=max)
             for attr, pattern in saved_patterns.items():
                 setattr(model.config, attr, pattern)
@@ -483,24 +550,20 @@ class MCoreMinitronSearcher(BaseSearcher):
             layers_to_drop = self.sorted_layers[num_layers_hp.active :]
             drop_mcore_language_model_layers(self.model, layers_to_drop=layers_to_drop)
 
-        # Update model config with pruned architecture
-        # kv_channels can be None so we need to save from original hidden_size and num_attention_heads
-        if self.model.config.kv_channels is None:
-            self.model.config.kv_channels = (
-                self.model.config.hidden_size // self.model.config.num_attention_heads
-            )
-        # num_query_groups can be None so we need to save from original num_attention_heads
-        if self.model.config.num_query_groups is None:
-            self.model.config.num_query_groups = self.model.config.num_attention_heads
-        # moe_ffn_hidden_size can be None so we need to save from original ffn_hidden_size
-        if (
-            self.model.config.moe_ffn_hidden_size is None
-            and self.model.config.num_moe_experts is not None
-        ):
-            self.model.config.moe_ffn_hidden_size = self.model.config.ffn_hidden_size
-        # Now set hparam active choices
-        for hp_name, hp_value in export_config.items():
-            setattr(self.model.config, hp_name, hp_value)
+        # Update model config (and newer MCore hybrid's per-layer copies) with pruned architecture
+        for config in [self.model.config, *getattr(self.model.decoder, "layer_config_list", [])]:
+            # kv_channels can be None so we need to save from original hidden_size and num_attention_heads
+            if config.kv_channels is None:
+                config.kv_channels = config.hidden_size // config.num_attention_heads
+            # num_query_groups can be None so we need to save from original num_attention_heads
+            if config.num_query_groups is None:
+                config.num_query_groups = config.num_attention_heads
+            # moe_ffn_hidden_size can be None so we need to save from original ffn_hidden_size
+            if config.moe_ffn_hidden_size is None and config.num_moe_experts is not None:
+                config.moe_ffn_hidden_size = config.ffn_hidden_size
+            # Now set hparam active choices
+            for hp_name, hp_value in export_config.items():
+                setattr(config, hp_name, hp_value)
 
         # Reinitialize the MoE token dispatcher after pruning
         for m in self.model.modules():
@@ -544,8 +607,15 @@ class MCoreMinitronSearcher(BaseSearcher):
             },
         )
 
+        # Depth choices must keep whole layer groups
+        group_size = self.config["layer_group_size"]
+        if "num_layers" in hp_choices:
+            hp_choices["num_layers"] = [n for n in hp_choices["num_layers"] if n % group_size == 0]
+
         # 2. Perform grid-search over the search space to find subnets fitting all constraints
         constraints_cache_key = tuple((k, max_metrics[k]) for k in active_metric_keys)
+        if group_size > 1:  # cached candidates of another grouping may split groups
+            constraints_cache_key += (("layer_group_size", group_size),)
         if constraints_cache_key not in self.all_candidates_per_constraint:
             max_num_layers = self.model.get_hparam("num_layers").max
             search_space_configs = MCoreMinitronSearcher._generate_search_space_combos(

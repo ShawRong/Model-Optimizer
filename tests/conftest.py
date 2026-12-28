@@ -15,15 +15,16 @@
 
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 
 import pytest
 import torch
-import torch.distributed as dist
 from _test_utils.fs_utils import assert_unmodified_tree
 from _test_utils.mlflow import FakeMlflow, pin_tracking_env
-from _test_utils.torch.distributed.utils import init_process
+from _test_utils.torch.distributed.utils import distributed_size_1
+from _test_utils.transient_errors import TRANSIENT_MARKERS, TransientError
 
 import modelopt.torch.opt as mto
 
@@ -41,31 +42,67 @@ def pytest_addoption(parser):
         help="Run manual tests",
     )
     parser.addoption(
+        "--run-nightly",
+        action="store_true",
+        default=False,
+        help="Run nightly tests (skipped on pull requests)",
+    )
+    parser.addoption(
         "--run-release",
         action="store_true",
         default=False,
         help="Run release tests",
     )
+    deploy = parser.getgroup("HF deployment")
+    deploy.addoption(
+        "--deploy-config", help="YAML file containing deployment run/backend overrides"
+    )
+    deploy.addoption("--deploy-tp", type=int, help="Override deployment tensor parallel size")
+    deploy.addoption("--deploy-backend", choices=("vllm", "sglang", "trtllm"))
 
 
 # Default per-test `call` wall-clock cap (seconds) by top-level tests/ subdirectory
 # Every collectible test group must be listed here else collection errors occur
 # A test can override its cap by adding ``@pytest.mark.timeout(...)``
 _DEFAULT_TIMEOUT = {
-    "examples": int(os.environ.get("MODELOPT_QA_TEST_TIMEOUT", 300)),
+    "examples": 300,
     "gpu": 120,
     "gpu_megatron": 120,
     "gpu_trtllm": 60,
     "gpu_vllm": 60,
     "regression": 180,
-    "unit": 120 if platform.system() == "Windows" else 60,
+    # Tests that spawn processes take 2-3x longer under pytest-xdist: 4 workers and their children
+    # share the 4 vCPUs of a CI runner (test_dist.py::test_data_parallel: 8-15 s serial, 25-35 s with
+    # xdist, over 60 s on a slow runner).
+    "unit": 120,
+}
+
+# Per-file fallback timeouts under tests/examples/ when MODELOPT_QA_TEST_TIMEOUT is unset
+# (deployment cases include checkpoint download, engine startup, and JIT/CUDA-graph setup).
+_EXAMPLE_PATH_DEFAULT_TIMEOUT = {
+    "examples/hf_ptq/test_deploy.py": 14400,
 }
 
 
+def _default_timeout(rel_path: Path) -> int:
+    group = rel_path.parts[0]
+    if group not in _DEFAULT_TIMEOUT:
+        raise pytest.UsageError(
+            f"tests/{group}/ has no default timeout; add '{group}' to "
+            "_DEFAULT_TIMEOUT in tests/conftest.py."
+        )
+    if group == "examples":
+        if (env_timeout := os.environ.get("MODELOPT_QA_TEST_TIMEOUT")) is not None:
+            return int(env_timeout)
+        return _EXAMPLE_PATH_DEFAULT_TIMEOUT.get(rel_path.as_posix(), _DEFAULT_TIMEOUT[group])
+    return _DEFAULT_TIMEOUT[group]
+
+
 def pytest_collection_modifyitems(config, items):
-    """Skip flag-gated tests and apply a default per-test timeout based on the test directory."""
+    """Skip flag-gated tests, apply a default per-test timeout, and rerun transient failures once."""
     skip_marks = [
         ("manual", "--run-manual"),
+        ("nightly", "--run-nightly"),
         ("release", "--run-release"),
     ]
 
@@ -85,13 +122,11 @@ def pytest_collection_modifyitems(config, items):
         # First path component under tests/ is the group dir (unit, gpu, examples, ...).
         # Crash loudly (rather than silently skip) if a group has no configured default, so a
         # newly added tests/<group>/ must be given an explicit timeout in the mapping above.
-        group = item.path.relative_to(tests_root).parts[0]
-        if group not in _DEFAULT_TIMEOUT:
-            raise pytest.UsageError(
-                f"tests/{group}/ has no default timeout; add '{group}' to "
-                "_DEFAULT_TIMEOUT in tests/conftest.py."
-            )
-        item.add_marker(pytest.mark.timeout(_DEFAULT_TIMEOUT[group]))
+        item.add_marker(pytest.mark.timeout(_default_timeout(item.path.relative_to(tests_root))))
+
+    for item in items:
+        only_rerun = [TransientError, *map(re.escape, TRANSIENT_MARKERS)]
+        item.add_marker(pytest.mark.flaky(reruns=1, reruns_delay=10, only_rerun=only_rerun))
 
 
 # General Fixtures #################################################################################
@@ -115,9 +150,9 @@ def cuda_capability():
 
 @pytest.fixture
 def distributed_setup_size_1():
-    init_process(rank=0, size=1, backend="nccl")
-    yield
-    dist.destroy_process_group()
+    # A failed test skips its own cleanup; leftover Megatron groups would fail every later test.
+    with distributed_size_1():
+        yield
 
 
 @pytest.fixture

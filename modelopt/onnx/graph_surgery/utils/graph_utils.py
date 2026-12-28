@@ -21,10 +21,31 @@ from collections import defaultdict, deque
 import numpy as np
 import onnx
 import torch
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, numpy_helper
 
 from ...logging_config import logger
 from .dtype_conversion import fp16_to_bf16_array
+
+__all__ = [
+    "add_initializer",
+    "add_value_info",
+    "array_to_initializer",
+    "cleanup_unused_ios",
+    "convert_initializers_to_dtype",
+    "convert_model_fp16_to_bf16",
+    "detect_model_dtype",
+    "find_initializer",
+    "find_node_by_name",
+    "find_node_by_output",
+    "find_nodes_by_pattern",
+    "get_all_tensors_used",
+    "get_consumers",
+    "get_onnx_dtype",
+    "initializer_to_array",
+    "remove_node",
+    "topological_sort_nodes",
+    "uses_external_data",
+]
 
 
 def uses_external_data(model_path: str) -> bool:
@@ -145,21 +166,34 @@ def detect_model_dtype(model: onnx.ModelProto) -> tuple[int, np.dtype]:
     return dominant_dtype, dtype_map.get(dominant_dtype, np.float32)
 
 
-def get_onnx_dtype(io_dtype: str) -> int:
-    """Convert string dtype to ONNX TensorProto dtype.
-
-    Args:
-        io_dtype: String representation of dtype ("float32", "float16", or "bfloat16").
-
-    Returns:
-        ONNX TensorProto data type constant.
-    """
-    dtype_map = {
-        "float32": TensorProto.FLOAT,
-        "float16": TensorProto.FLOAT16,
-        "bfloat16": TensorProto.BFLOAT16,
+def get_onnx_dtype(io_dtype: int | str, *, strict: bool = False) -> int:
+    """Resolve ONNX codes, names, and NumPy aliases; default unknown names to FP16 unless strict."""
+    if isinstance(io_dtype, int):
+        return io_dtype
+    key = str(io_dtype).strip()
+    members = dict(TensorProto.DataType.items())
+    if key.isdecimal() and int(key) in members.values():
+        return int(key)
+    aliases = {
+        "float32": "FLOAT",
+        "float64": "DOUBLE",
+        "fp32": "FLOAT",
+        "fp16": "FLOAT16",
+        "str": "STRING",
+        **{
+            f"{prefix}{bits}": f"{name}{bits}"
+            for prefix, name in (("u", "UINT"), ("i", "INT"))
+            for bits in (8, 16, 32, 64)
+        },
     }
-    return dtype_map.get(io_dtype, TensorProto.FLOAT16)
+    dtype = members.get(aliases.get(key.lower(), key.upper()))
+    if dtype is not None:
+        return dtype
+    if strict:
+        raise ValueError(
+            f"Unknown dtype {io_dtype!r}. Use an ONNX type name, NumPy name, or integer code."
+        )
+    return TensorProto.FLOAT16
 
 
 def find_nodes_by_pattern(graph: onnx.GraphProto, pattern: str) -> list[onnx.NodeProto]:
@@ -438,28 +472,27 @@ def add_initializer(
     name: str,
     data: np.ndarray,
     dtype: int = TensorProto.FLOAT16,
-) -> None:
-    """Add an initializer (constant tensor) to the graph.
-
-    Args:
-        graph: ONNX graph to modify.
-        name: Name for the initializer.
-        data: Numpy array data.
-        dtype: ONNX data type for the tensor.
-    """
-    if dtype == TensorProto.BFLOAT16:
-        # For bfloat16, data comes as int16 view - create raw tensor
-        tensor = onnx.TensorProto()
-        tensor.name = name
-        tensor.data_type = TensorProto.BFLOAT16
-        tensor.dims.extend(data.shape)
-        tensor.raw_data = data.tobytes()
-    else:
-        tensor = numpy_helper.from_array(data, name=name)
+    *,
+    with_value_info: bool = True,
+) -> str:
+    """Add or reuse an identical initializer; reject name conflicts before changing the graph."""
+    is_bf16 = dtype == TensorProto.BFLOAT16
+    if not is_bf16:
+        data = np.asarray(data, dtype=onnx.helper.tensor_dtype_to_np_dtype(dtype))
+    tensor = array_to_initializer(data, name, is_bfloat16=is_bf16)
+    existing = find_initializer(graph, name)
+    if existing is not None:
+        if (
+            existing.data_type != dtype
+            or list(existing.dims) != list(tensor.dims)
+            or numpy_helper.to_array(existing).tobytes() != numpy_helper.to_array(tensor).tobytes()
+        ):
+            raise ValueError(f"Conflicting generated initializer {name!r}")
+        return name
     graph.initializer.append(tensor)
-    # Also add to value_info for shape inference
-    value_info = helper.make_tensor_value_info(name, dtype, list(data.shape))
-    graph.value_info.append(value_info)
+    if with_value_info:
+        add_value_info(graph, name, dtype, list(data.shape))
+    return name
 
 
 def convert_initializers_to_dtype(graph: onnx.GraphProto, target_dtype_str: str = "float16") -> int:
@@ -613,3 +646,13 @@ def convert_model_fp16_to_bf16(graph: onnx.GraphProto, verbose: bool = True) -> 
         logger.info(f"  Outputs: {stats['outputs_converted']}")
 
     return stats
+
+
+def add_value_info(
+    graph: onnx.GraphProto,
+    name: str,
+    dtype: int = onnx.TensorProto.FLOAT,
+    shape: list | tuple | None = None,
+) -> None:
+    """Append a ``value_info`` entry for tensor *name* with *dtype* and *shape*."""
+    graph.value_info.append(onnx.helper.make_tensor_value_info(name, dtype, shape))

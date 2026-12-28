@@ -18,6 +18,7 @@
 import numpy as np
 import pytest
 import torch
+import yaml
 from _test_utils.torch.quantization.models import SimpleLinear
 from _test_utils.torch.quantization.tensor_quant_common import FakeTensorQuantTester
 
@@ -25,6 +26,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.nn.modules.tensor_quantizer as tensor_quantizer_module
 from modelopt.torch.quantization import QuantModuleRegistry, tensor_quant
 from modelopt.torch.quantization.config import QuantizerAttributeConfig, RotateConfig
+from modelopt.torch.quantization.conversion import create_and_replace_svdquant_linear_on_the_fly
 from modelopt.torch.quantization.nn import (
     SequentialQuantizer,
     TensorQuantizer,
@@ -64,8 +66,9 @@ def test_cpu_integer_carrier_strict_capture_preserves_custom_op(num_bits):
     torch.testing.assert_close(exported.module()(inputs, amax), expected)
 
 
-def test_cpu_fp8_quantizer_strict_capture_preserves_custom_op():
-    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), narrow_range=False))
+@pytest.mark.parametrize("num_bits", [8, (4, 3)])
+def test_cpu_quantizer_strict_capture_preserves_custom_op(num_bits):
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=num_bits, narrow_range=False))
     quantizer.amax = torch.tensor(1.0)
     inputs = (torch.randn(4, 32),)
 
@@ -402,6 +405,47 @@ def test_fold_weight_keep_attrs_keeps_calibration_attrs_inactive(monkeypatch):
         unregister_quant_backend(backend_name)
 
 
+def test_fold_weight_folds_svdquant_lora():
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3))
+    inputs = torch.randn(2, 4)
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+        ],
+        "algorithm": "max",
+    }
+    mtq.quantize(model, config, lambda m: m(inputs))
+    create_and_replace_svdquant_linear_on_the_fly(model)
+    model[0].weight_quantizer.svdquant_lora_a = torch.randn(2, 4)
+    model[0].weight_quantizer.svdquant_lora_b = torch.randn(3, 2)
+    output_before = model(inputs)
+
+    mtq.fold_weight(model)
+
+    assert not hasattr(model[0].weight_quantizer, "_svdquant_lora_a")
+    assert torch.allclose(model(inputs), output_before, atol=1e-6)
+
+
+@torch.no_grad()
+def test_fold_weight_folds_sequential_weight_quantizer():
+    model = SimpleLinear()
+    inputs = model.get_input()
+    mtq.quantize(model, {**WINT4INT8_CFG, "algorithm": "max"}, lambda m: m(inputs))
+    expected = {
+        module: module.weight_quantizer(module.weight)
+        for module in model.modules()
+        if isinstance(getattr(module, "weight_quantizer", None), SequentialQuantizer)
+    }
+    assert expected
+
+    mtq.fold_weight(model)
+
+    for module, weight in expected.items():
+        assert torch.equal(module.weight, weight)
+        assert not any(q.is_enabled or hasattr(q, "_amax") for q in module.weight_quantizer)
+
+
 def test_temporarily_fold_weights_restores_after_exception(monkeypatch):
     calls = []
     backend_name = "test_temporary_fold_backend"
@@ -623,3 +667,93 @@ def test_preserve_quantizer_attributes_context_restores_type_and_properties():
         quantizer.get_modelopt_state(properties_only=True) for quantizer in model.weight_quantizer
     ]
     assert restored_states == original_states
+
+
+def test_set_quantizer_by_cfg_exact_names_match_the_full_walk():
+    def make_model():
+        model = torch.nn.Sequential(
+            *(QuantModuleRegistry.convert(torch.nn.Linear(4, 4)) for _ in range(2))
+        )
+        # A fused-experts quantizer list, whose members the singular name also matches.
+        model.add_module("experts", torch.nn.Module())
+        model.experts.gate_up_proj_weight_quantizers = torch.nn.ModuleList(
+            TensorQuantizer() for _ in range(2)
+        )
+        return model
+
+    def states(model):
+        return [
+            (
+                name,
+                type(module).__name__,
+                module.get_modelopt_state(properties_only=True)
+                if isinstance(module, TensorQuantizer)
+                else None,
+            )
+            for name, module in model.named_modules()
+        ]
+
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "0.weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}},
+        # Replaces the quantizer with a SequentialQuantizer, whose members the next entry names.
+        {"quantizer_name": "0.input_quantizer", "cfg": [{"num_bits": 4}, {"num_bits": 8}]},
+        {"quantizer_name": "0.input_quantizer.1", "cfg": {"num_bits": (4, 3)}},
+        {
+            "quantizer_name": "1.weight_quantizer",
+            "cfg": {"num_bits": 8},
+            "parent_class": "nn.Linear",
+        },
+        {"quantizer_name": "1.input_quantizer", "enable": True},
+        {"quantizer_name": "experts.gate_up_proj_weight_quantizer", "cfg": {"num_bits": 4}},
+        {"quantizer_name": "experts.gate_up_proj_weight_quantizers.1", "enable": False},
+        # Replaces the SequentialQuantizer with a TensorQuantizer again.
+        {"quantizer_name": "0.input_quantizer", "cfg": {"num_bits": 8}},
+        {"quantizer_name": "missing.weight_quantizer", "cfg": {"num_bits": 4}},
+    ]
+    # A one-character class makes a name a wildcard, which walks the whole model.
+    walked_cfg = [
+        {
+            **entry,
+            "quantizer_name": f"{entry['quantizer_name'][:-1]}[{entry['quantizer_name'][-1]}]",
+        }
+        if entry["quantizer_name"] != "*"
+        else entry
+        for entry in quant_cfg
+    ]
+    model, walked = make_model(), make_model()
+    mtq.set_quantizer_by_cfg(model, quant_cfg)
+    mtq.set_quantizer_by_cfg(walked, walked_cfg)
+    assert states(model) == states(walked) != states(make_model())
+
+    # A call walks the model once, not once per exact entry.
+    walks = []
+    walk = model.named_modules
+    model.named_modules = lambda *args, **kwargs: walks.append(None) or walk(*args, **kwargs)
+    names = [name for name, module in walk() if isinstance(module, TensorQuantizer)]
+    mtq.set_quantizer_by_cfg(model, [{"quantizer_name": n, "enable": True} for n in names])
+    assert len(walks) == 1
+
+
+@pytest.mark.parametrize(
+    "attribute_cfg",
+    [
+        {
+            "num_bits": (2, 1),
+            "axis": None,
+            "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+        },
+        {"num_bits": (4, 3), "axis": None, "use_constant_amax": True},
+        {"num_bits": 8, "axis": 0, "unsigned": True, "narrow_range": True, "type": "dynamic"},
+        {"num_bits": "custom", "backend": "custom_backend", "backend_extra_args": {"offset": 0.25}},
+        {"enable": False},
+    ],
+)
+def test_attribute_config_from_modelopt_state_round_trips_yaml(attribute_cfg):
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(**attribute_cfg))
+    state = quantizer.get_modelopt_state(properties_only=True)
+    restored_cfg = TensorQuantizer.attribute_config_from_modelopt_state(
+        yaml.safe_load(yaml.safe_dump(state))
+    )
+    restored = TensorQuantizer(QuantizerAttributeConfig(**restored_cfg))
+    assert restored.get_modelopt_state(properties_only=True) == state
